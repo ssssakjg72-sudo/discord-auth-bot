@@ -63,7 +63,7 @@ function runnerPageHtml() {
 <div class="wrap">
   <div class="card" id="loginCard">
     <h1>▶️ コードランナー（オーナー専用）</h1>
-    <p class="muted">JavaScript（.js）/ Python（.py）/ HTML（.html）ファイルをアップロードして、このサーバー上で起動・停止できます。WebアプリやHTMLはURLで開けて、選べば公開もできます。<br>
+    <p class="muted">JavaScript / TypeScript / Python / HTML・CSS・JSON等の静的ファイル / Zipプロジェクトをアップロードして、このサーバー上で起動・停止できます。Webアプリや静的サイトはURLで開けて、選べば公開もできます。<br>
     使えるのはBotオーナーだけです。Discord公式の認証画面でオーナー本人確認をしてから使えます（セッションは30分）。</p>
     <p><a class="btn" id="login" href="#">Discordでログイン（オーナーのみ）</a></p>
     <p id="msg"></p>
@@ -88,12 +88,15 @@ function runnerPageHtml() {
       <div class="alert">⚠️ アップロードしたコードは別プロセスで実行されます。Botのトークン等の秘密情報は渡されず、作業フォルダも分離され、ファイル削除や子プロセス実行などの危険な操作はブロックされます。実行時間・メモリにも上限があり、自動停止します。<br>
       ただしネットワーク通信までは制限できません。<strong>信頼できる自分のコードだけ</strong>をアップロードしてください。<br>
       Webアプリは環境変数 <strong>PORT</strong>（HOST=127.0.0.1）で待ち受けてください（JS: process.env.PORT、Python: os.getenv("PORT")）。起動すると「Webで開く」ボタンが出ます。<strong>公開は既定OFF</strong>で、「公開する」を押したときだけ誰でも見られる公開URLが有効になります。個人情報や管理機能を含むものは公開しないでください。</div>
-      <label for="file">コードファイル（.js / .py / .html・256KBまで）</label>
-      <input type="file" id="file" accept=".js,.py,.html,.htm,text/javascript,text/x-python,text/html">
+      <h2 style="margin-top:16px">対応形式</h2>
+      <div id="formats"><p class="muted">JavaScript（.js/.mjs/.cjs）/ TypeScript（.ts/.mts/.cts/.tsx）/ Python（.py）/ HTML（.html/.htm）/ CSS・JSON・テキスト等（.css/.json/.txt/.md/.xml/.svg/.csv）/ Zipプロジェクト（.zip・複数ファイル構成）</p></div>
+      <label for="file">コードファイル（単体コード256KB・静的ファイル1MB・Zip 2MBまで）</label>
+      <input type="file" id="file" accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.zip">
+      <p class="muted">Zipは展開して入口（package.jsonのmain / index.js / server.js / main.py / app.py / index.html等）を自動検出します。Zip内は200ファイル・展開後5MBまで。実行ファイル（.exe等）や .env を含むZipはアップロードできません。</p>
       <p class="muted">またはコードを貼り付け:</p>
       <label for="pasteName">ファイル名</label>
-      <input type="text" id="pasteName" placeholder="例: my-bot.js / app.py / page.html" autocomplete="off">
-      <label for="pasteCode">コード（JSはCommonJS形式。require('discord.js') 等のライブラリは使えます。Pythonは標準ライブラリのみ）</label>
+      <input type="text" id="pasteName" placeholder="例: my-bot.js / app.ts / main.py / page.html / data.json" autocomplete="off">
+      <label for="pasteCode">コード（JS/TSはrequire('discord.js')等のライブラリ可。Pythonは標準ライブラリのみ。Zipはファイル選択から）</label>
       <textarea id="pasteCode" placeholder="console.log('hello');"></textarea>
       <p><button id="upload">アップロード</button></p>
       <p id="msg2"></p>
@@ -253,6 +256,13 @@ function runnerPageHtml() {
   function renderScripts() {
     if (!scriptsData) return;
     var limits = scriptsData.limits || {};
+    if (scriptsData.formats) {
+      document.getElementById('formats').innerHTML = scriptsData.formats.map(function (f) {
+        return '<div class="entry"><div class="meta"><strong>' + esc(f.label) + '</strong> '
+          + '<span class="badge">' + esc(f.exts) + '</span>'
+          + '<div class="type">' + esc(f.note) + '</div></div></div>';
+      }).join('');
+    }
     document.getElementById('limits').textContent =
       '保存 ' + scriptsData.scripts.length + '/' + limits.maxScripts + '件 ／ 起動中 '
       + scriptsData.runningCount + '/' + limits.maxRunning + '件 ／ 自動停止まで最大'
@@ -270,7 +280,7 @@ function runnerPageHtml() {
       var badge = s.running
         ? '<span class="badge on">起動中</span>'
         : '<span class="badge">停止中</span>';
-      var typeLabel = s.type === 'python' ? 'Python' : (s.type === 'html' ? 'HTML' : 'JavaScript');
+      var typeLabel = s.typeLabel || s.type;
       var publicBadge = s.public
         ? ' <span class="badge" style="background:#b25e09">🌐 公開中</span>'
         : ' <span class="badge">非公開</span>';
@@ -284,7 +294,10 @@ function runnerPageHtml() {
           + '" target="_blank" rel="noopener">' + esc(location.origin + s.publicUrl) + '</a> '
           + '<button class="sub" data-copy="' + esc(location.origin + s.publicUrl) + '">コピー</button></div>';
       }
-      var sub = Math.max(1, Math.round(s.size / 1024)) + 'KB ／ '
+      var sub = Math.max(1, Math.round(s.size / 1024)) + 'KB'
+        + (s.entry ? ' ／ 入口: ' + s.entry : '')
+        + (s.fileCount ? ' ／ ' + s.fileCount + 'ファイル' : '')
+        + ' ／ '
         + new Date(s.uploadedAt).toLocaleString('ja-JP')
         + (s.running && s.startedAt ? ' ／ 起動: ' + new Date(s.startedAt).toLocaleTimeString('ja-JP') : '')
         + (!s.running && s.lastExit ? ' ／ ' + s.lastExit.reason : '');
@@ -389,11 +402,11 @@ function runnerPageHtml() {
     var fileInput = document.getElementById('file');
     var file = fileInput.files && fileInput.files[0];
     var btn = document.getElementById('upload');
-    function send(name, content) {
+    function send(name, content, contentBase64) {
       btn.disabled = true;
       api('/api/admin/scripts/upload', {
         method: 'POST',
-        body: JSON.stringify({ name: name, content: content }),
+        body: JSON.stringify({ name: name, content: content, contentBase64: contentBase64 }),
       }).then(function (r) {
         btn.disabled = false;
         if (!r.data.ok) { show(msg2, r.data.error || 'アップロードできませんでした', false); return; }
@@ -406,10 +419,28 @@ function runnerPageHtml() {
       }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
     }
     if (file) {
-      if (!/\\.(js|py|html?)$/i.test(file.name)) { show(msg2, 'JavaScript（.js）/ Python（.py）/ HTML（.html）ファイルだけアップロードできます', false); return; }
-      if (file.size > 256 * 1024) { show(msg2, 'ファイルが大きすぎます（上限256KB）', false); return; }
-      file.text().then(function (text) { send(file.name, text); })
-        .catch(function () { show(msg2, 'ファイルを読めませんでした', false); });
+      var isZip = /\\.zip$/i.test(file.name);
+      if (!/\\.(js|mjs|cjs|ts|mts|cts|tsx|py|html?|css|json|txt|md|xml|svg|csv|zip)$/i.test(file.name)) {
+        show(msg2, '対応形式は JS/TS/Python/HTML/CSS/JSON等の静的ファイル/Zip です', false); return;
+      }
+      var limit = isZip ? 2 * 1024 * 1024
+        : (/\\.(html?|css|json|txt|md|xml|svg|csv)$/i.test(file.name) ? 1024 * 1024 : 256 * 1024);
+      if (file.size > limit) {
+        show(msg2, 'ファイルが大きすぎます（上限' + Math.round(limit / 1024) + 'KB）', false); return;
+      }
+      if (isZip) {
+        file.arrayBuffer().then(function (buf) {
+          var bytes = new Uint8Array(buf);
+          var binary = '';
+          for (var i = 0; i < bytes.length; i += 32768) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+          }
+          send(file.name, null, btoa(binary));
+        }).catch(function () { show(msg2, 'ファイルを読めませんでした', false); });
+      } else {
+        file.text().then(function (text) { send(file.name, text); })
+          .catch(function () { show(msg2, 'ファイルを読めませんでした', false); });
+      }
       return;
     }
     var name = document.getElementById('pasteName').value.trim() || 'script.js';

@@ -998,7 +998,7 @@ async function handleScriptAction(req, res, action) {
     // アップロードは本文が大きいので上限を広げる（ファイル自体の上限はscripts側）
     parsed = await readJsonBody(
       req,
-      action === 'upload' ? scriptsRunner.MAX_SCRIPT_BYTES * 2 + 10000 : 20000,
+      action === 'upload' ? scriptsRunner.MAX_ZIP_BYTES * 2 + 100000 : 20000,
     );
   } catch {
     return sendAdminJson(res, 413, { ok: false, error: 'ファイルが大きすぎます' });
@@ -1006,7 +1006,7 @@ async function handleScriptAction(req, res, action) {
   if (!parsed) return sendAdminJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
 
   let result;
-  if (action === 'upload') result = scriptsRunner.uploadScript(parsed.name, parsed.content);
+  if (action === 'upload') result = scriptsRunner.uploadScript(parsed.name, parsed.content, parsed.contentBase64);
   else if (action === 'run') result = await scriptsRunner.runScript(parsed.id);
   else if (action === 'stop') result = scriptsRunner.stopScript(parsed.id);
   else if (action === 'delete') result = scriptsRunner.deleteScript(parsed.id);
