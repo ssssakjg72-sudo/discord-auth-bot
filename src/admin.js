@@ -1,7 +1,10 @@
 'use strict';
 
 /**
- * サイト（Webページ）から /計 の追加稼働データを送るためのオーナー専用管理ページ。
+ * サイト（Webページ）から /計 の追加稼働データを送るための管理ページ。
+ * ログインはBotオーナー、またはBot参加サーバーの管理者（Administrator権限）。
+ * /計 の追加・削除は従来どおりオーナー専用で、サーバー管理者は
+ * 自分が管理者のサーバーへのBot経由メッセージ送信だけができる。
  *
  * - GET  /admin              : 管理ページ（スマホ向け日本語UI）
  * - POST /api/admin/login    : Discordアクセストークンをサーバー側で検証し、
@@ -10,6 +13,7 @@
  * - GET  /api/admin/state    : Bot参加サーバー一覧・種類・追加済み一覧（要セッション）
  * - POST /api/admin/entries  : /計 と同じデータを追加して即時稼働（要セッション）
  * - POST /api/admin/entries/delete : 追加データを取り除く（要セッション）
+ * - POST /api/admin/message  : Bot経由でチャンネルへEmbedメッセージ送信（要セッション）
  *
  * ログインは Discord公式OAuth（scope=identify）。
  * リダイレクトURIは既存の /auth を再利用し（state=admin.<nonce>）、
@@ -21,7 +25,7 @@
  */
 
 const crypto = require('crypto');
-const { EmbedBuilder } = require('discord.js');
+const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { getSettings, isOwnerId } = require('./settings');
 const {
   KEI_TYPES,
@@ -38,6 +42,8 @@ const SESSION_COOKIE = 'admin_session';
 const SESSION_TTL_MS = 30 * 60 * 1000; // 30分
 const LOGIN_RATE_LIMIT = 10; // 10分あたりのログイン試行上限（IPごと）
 const loginAttempts = new Map();
+const sendAttempts = new Map(); // ユーザーごとの送信レート制限
+const SEND_RATE_LIMIT = 10; // 1分あたりの送信上限（ユーザーごと）
 
 const EFFECT_NOTES = {
   ng_word: 'この言葉を含むメッセージは削除されます。',
@@ -56,10 +62,12 @@ function signSession(payloadPart, secret) {
   return crypto.createHmac('sha256', secret).update(`admin-session.${payloadPart}`).digest('base64url');
 }
 
-function issueSession(userId, secret) {
+function issueSession(userId, secret, profile = {}) {
   const now = Date.now();
   const payload = {
     uid: String(userId),
+    name: profile.name ? String(profile.name).slice(0, 64) : null,
+    avatar: profile.avatar ? String(profile.avatar) : null,
     iat: now,
     exp: now + SESSION_TTL_MS,
     nonce: crypto.randomBytes(9).toString('base64url'),
@@ -84,7 +92,7 @@ function verifySession(token, secret) {
     return null;
   }
   if (!payload.uid || !payload.exp || Date.now() > payload.exp) return null;
-  if (!isOwnerId(payload.uid)) return null;
+  // オーナーかどうかは各APIで判定する（サーバー管理者もログインできるため）
   return payload;
 }
 
@@ -184,6 +192,46 @@ function guildList(client) {
     .sort((a, b) => a.name.localeCompare(b.name, 'ja'));
 }
 
+function avatarUrl(userId, avatarHash) {
+  if (avatarHash) return `https://cdn.discordapp.com/avatars/${userId}/${avatarHash}.png?size=128`;
+  let index = 0;
+  try { index = Number((BigInt(userId) >> 22n) % 6n); } catch { index = 0; }
+  return `https://cdn.discordapp.com/embed/avatars/${index}.png`;
+}
+
+/** そのユーザーが管理者（Administrator）であるBot参加サーバーのID一覧 */
+async function adminGuildIds(client, userId) {
+  if (!client || !client.guilds) return [];
+  const ids = [];
+  for (const guild of client.guilds.cache.values()) {
+    if (guild.ownerId === String(userId)) { ids.push(guild.id); continue; }
+    const member = guild.members.cache.get(String(userId))
+      || await guild.members.fetch(String(userId)).catch(() => null);
+    if (member && member.permissions && member.permissions.has(PermissionFlagsBits.Administrator)) {
+      ids.push(guild.id);
+    }
+  }
+  return ids;
+}
+
+async function canManageGuild(client, guild, userId) {
+  if (isOwnerId(userId)) return true;
+  if (!guild) return false;
+  if (guild.ownerId === String(userId)) return true;
+  const member = guild.members.cache.get(String(userId))
+    || await guild.members.fetch(String(userId)).catch(() => null);
+  return Boolean(member && member.permissions
+    && member.permissions.has(PermissionFlagsBits.Administrator));
+}
+
+function sendRateLimited(userId) {
+  const now = Date.now();
+  const attempts = (sendAttempts.get(String(userId)) || []).filter((t) => t > now - 60 * 1000);
+  attempts.push(now);
+  sendAttempts.set(String(userId), attempts);
+  return attempts.length > SEND_RATE_LIMIT;
+}
+
 function entryLabel(guild, entry) {
   if (entry.type === 'keyword_response') return `「${entry.keyword}」→「${entry.response}」`;
   if (entry.type === 'ng_word') return `「${entry.value}」`;
@@ -200,17 +248,22 @@ function entryLabel(guild, entry) {
   return role ? `@${role.name}（${entry.value}）` : `ロールID: ${entry.value}`;
 }
 
-function statePayload(client, guildId) {
-  const guilds = guildList(client);
-  const guild = guildId && client ? client.guilds.cache.get(guildId) : null;
+function statePayload(client, guildId, session = null) {
+  const owner = session ? isOwnerId(session.uid) : true;
+  const allowed = session && Array.isArray(session.guilds) ? new Set(session.guilds) : null;
+  const guilds = guildList(client).filter((g) => owner || !allowed || allowed.has(g.id));
+  const guild = guildId && client && guilds.some((g) => g.id === guildId)
+    ? client.guilds.cache.get(guildId) : null;
   const settings = guild ? getSettings(guild.id) : null;
-  const entries = settings ? getKeiEntries(settings) : [];
+  const entries = owner && settings ? getKeiEntries(settings) : [];
   const typeName = (value) => {
     const type = KEI_TYPES.find((t) => t.value === value);
     return type ? type.name : value;
   };
   return {
     ok: true,
+    isOwner: owner,
+    user: session ? { id: session.uid, name: session.name || null } : null,
     guilds,
     guildId: guild ? guild.id : null,
     types: KEI_TYPES.map((type) => ({
@@ -228,8 +281,19 @@ function statePayload(client, guildId) {
       : [],
     channels: guild
       ? [...guild.channels.cache.values()]
-          .filter((channel) => channel.isTextBased && channel.isTextBased())
-          .map((channel) => ({ id: channel.id, name: channel.name }))
+          .filter((channel) => channel.isTextBased && channel.isTextBased()
+            && typeof channel.send === 'function')
+          .map((channel) => {
+            const me = guild.members.me;
+            const perms = me && channel.permissionsFor ? channel.permissionsFor(me) : null;
+            const canSend = !perms || perms.has([
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.EmbedLinks,
+            ]);
+            const parent = channel.parent && channel.parent.name ? `${channel.parent.name} / ` : '';
+            return { id: channel.id, name: `${parent}#${channel.name}`, canSend };
+          })
           .sort((a, b) => a.name.localeCompare(b.name, 'ja'))
       : [],
     entries: entries.map((entry) => ({
@@ -247,7 +311,7 @@ function statePayload(client, guildId) {
 
 // ---------- APIハンドラ ----------
 
-async function handleLogin(req, res) {
+async function handleLogin(req, res, deps = {}) {
   if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
   if (loginRateLimited(req)) {
     return sendAdminJson(res, 429, { ok: false, error: 'ログイン試行が多すぎます。少し待ってから再度お試しください' });
@@ -269,16 +333,26 @@ async function handleLogin(req, res) {
     return sendAdminJson(res, 401, { ok: false, error: 'Discord認証の確認に失敗しました' });
   }
   const me = await meRes.json();
-  if (!isOwnerId(me.id)) {
-    console.warn(`管理ページへのオーナー以外からのログイン試行を拒否: user=${me.id}`);
-    return sendAdminJson(res, 403, { ok: false, error: 'このページはBotオーナー専用です' });
+  const owner = isOwnerId(me.id);
+  const adminGuilds = owner ? [] : await adminGuildIds(deps.client, me.id);
+  if (!owner && adminGuilds.length === 0) {
+    console.warn(`管理ページへの権限なしログイン試行を拒否: user=${me.id}`);
+    return sendAdminJson(res, 403, {
+      ok: false,
+      error: 'このページはBotオーナーと、Botが参加しているサーバーの管理者だけが使えます',
+    });
   }
 
-  const session = issueSession(me.id, process.env.AUTH_SECRET);
+  const displayName = me.global_name || me.username;
+  const session = issueSession(me.id, process.env.AUTH_SECRET, {
+    name: displayName, avatar: me.avatar || null,
+  });
+  // 管理者サーバー一覧はセッション発行直後のstate取得でも使うため、
+  // 署名済みセッションとは別に、ログイン応答で返すだけにする（権限は送信時に再確認）
   return sendAdminJson(
     res,
     200,
-    { ok: true, username: me.global_name || me.username, avatar: me.avatar || null, id: me.id },
+    { ok: true, username: displayName, avatar: me.avatar || null, id: me.id, isOwner: owner },
     { 'Set-Cookie': sessionCookieHeader(req, session, Math.floor(SESSION_TTL_MS / 1000)) },
   );
 }
@@ -325,6 +399,9 @@ async function handleAddEntry(req, res, deps) {
   if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
   const session = requireSession(req, res);
   if (!session) return undefined;
+  if (!isOwnerId(session.uid)) {
+    return sendAdminJson(res, 403, { ok: false, error: '/計 の追加はBotオーナー専用です' });
+  }
   const parsed = await readJsonBody(req);
   if (!parsed) return sendAdminJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
 
@@ -358,7 +435,7 @@ async function handleAddEntry(req, res, deps) {
       ? `✅ 追加して稼働開始しました: ${entryLabel(guild, result.entry)}`
       : 'すでに稼働中です（重複のため追加していません）',
     effect,
-    state: statePayload(deps.client, guild.id),
+    state: statePayload(deps.client, guild.id, session),
   });
 }
 
@@ -366,6 +443,9 @@ async function handleDeleteEntry(req, res, deps) {
   if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
   const session = requireSession(req, res);
   if (!session) return undefined;
+  if (!isOwnerId(session.uid)) {
+    return sendAdminJson(res, 403, { ok: false, error: '/計 の削除はBotオーナー専用です' });
+  }
   const parsed = await readJsonBody(req);
   if (!parsed) return sendAdminJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
 
@@ -393,7 +473,106 @@ async function handleDeleteEntry(req, res, deps) {
     ok: true,
     removed: result.removed,
     message: result.removed ? `🗑️ 削除しました: ${entryLabel(guild, target)}` : 'その追加データは見つかりませんでした',
-    state: statePayload(deps.client, guild.id),
+    state: statePayload(deps.client, guild.id, session),
+  });
+}
+
+async function handleSendMessage(req, res, deps) {
+  if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
+  const session = requireSession(req, res);
+  if (!session) return undefined;
+  if (sendRateLimited(session.uid)) {
+    return sendAdminJson(res, 429, { ok: false, error: '送信が多すぎます。1分ほど待ってから再度お試しください' });
+  }
+  const parsed = await readJsonBody(req);
+  if (!parsed) return sendAdminJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
+
+  const guild = deps.client ? deps.client.guilds.cache.get(String(parsed.guildId || '')) : null;
+  if (!guild) return sendAdminJson(res, 400, { ok: false, error: 'サーバーを選んでください（Botが参加しているサーバーのみ）' });
+  if (!await canManageGuild(deps.client, guild, session.uid)) {
+    return sendAdminJson(res, 403, { ok: false, error: 'そのサーバーの管理者ではないため送信できません' });
+  }
+
+  const channel = guild.channels.cache.get(String(parsed.channelId || ''))
+    || await guild.channels.fetch(String(parsed.channelId || '')).catch(() => null);
+  if (!channel || !channel.isTextBased() || typeof channel.send !== 'function') {
+    return sendAdminJson(res, 400, { ok: false, error: '送信先チャンネルを選んでください' });
+  }
+  const me = guild.members.me;
+  const perms = me && channel.permissionsFor ? channel.permissionsFor(me) : null;
+  if (perms && !perms.has([
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.SendMessages,
+    PermissionFlagsBits.EmbedLinks,
+  ])) {
+    return sendAdminJson(res, 403, {
+      ok: false,
+      error: 'Botにそのチャンネルへの送信権限がありません（チャンネルを見る／メッセージを送信／埋め込みリンクを確認してください）',
+    });
+  }
+
+  const content = String(parsed.content || '').trim();
+  const title = String(parsed.title || '').trim();
+  if (!content) return sendAdminJson(res, 400, { ok: false, error: 'メッセージ本文を入力してください' });
+  if (content.length > 4000) return sendAdminJson(res, 400, { ok: false, error: '本文は4000文字以内にしてください' });
+  if (title.length > 256) return sendAdminJson(res, 400, { ok: false, error: 'タイトルは256文字以内にしてください' });
+  const allowMentions = parsed.allowMentions === true;
+
+  // 送信者表示: セッションの表示名・アイコン。古いセッションならDiscordから取得
+  let senderName = session.name || null;
+  let senderAvatar = session.avatar || null;
+  if (!senderName && deps.client) {
+    const user = await deps.client.users.fetch(session.uid).catch(() => null);
+    if (user) {
+      senderName = user.globalName || user.username;
+      senderAvatar = user.avatar || null;
+    }
+  }
+  senderName = senderName || `ユーザーID: ${session.uid}`;
+  const icon = avatarUrl(session.uid, senderAvatar);
+
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setAuthor({ name: `${senderName}（管理ページから送信）`, iconURL: icon })
+    .setDescription(content)
+    .setFooter({ text: `送信者: ${senderName}（ID: ${session.uid}）`, iconURL: icon })
+    .setTimestamp();
+  if (title) embed.setTitle(title);
+
+  // Embed内のメンションは通知されないため、許可時のみメンション部分を本文にも出す
+  let mentionLine = '';
+  if (allowMentions) {
+    const tokens = content.match(/<@!?(\d+)>|<@&(\d+)>|@everyone|@here/g) || [];
+    mentionLine = [...new Set(tokens)].join(' ');
+  }
+  const sent = await channel.send({
+    ...(mentionLine ? { content: mentionLine } : {}),
+    embeds: [embed],
+    allowedMentions: allowMentions
+      ? { parse: ['users', 'roles', 'everyone'] }
+      : { parse: [] },
+  });
+
+  if (deps.sendLog) {
+    await deps.sendLog(
+      guild,
+      getSettings(guild.id),
+      new EmbedBuilder()
+        .setTitle('📨 管理ページからメッセージ送信')
+        .setColor(0x5865f2)
+        .setAuthor({ name: senderName, iconURL: icon })
+        .setDescription(
+          `送信者: <@${session.uid}>（${senderName}）\n送信先: <#${channel.id}>\n`
+          + `メンション: ${allowMentions ? '許可' : '無効'}\n`
+          + `内容:\n${content.slice(0, 1000)}${content.length > 1000 ? '…' : ''}`)
+        .setTimestamp(),
+    ).catch((err) => console.error('メッセージ送信のログ送信に失敗:', err));
+  }
+  return sendAdminJson(res, 200, {
+    ok: true,
+    message: `✅ #${channel.name} に送信しました（送信者: ${senderName} と表示されます）`,
+    messageId: sent.id,
+    url: sent.url || null,
   });
 }
 
@@ -406,7 +585,7 @@ function adminPageHtml() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>管理ページ（オーナー専用）</title>
+<title>管理ページ（オーナー・サーバー管理者専用）</title>
 <style>
   * { box-sizing: border-box; }
   [hidden] { display:none !important; }
@@ -422,6 +601,7 @@ function adminPageHtml() {
     #main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
     #main[hidden] { display:none !important; }
     #main .card { margin-bottom:0; }
+    #messageCard { grid-column:1 / -1; }
   }
   @media (max-width: 520px) {
     body { padding:12px; }
@@ -432,7 +612,7 @@ function adminPageHtml() {
   h2 { font-size:16px; margin:0 0 12px; }
   .muted { color:#b5bac1; font-size:13px; line-height:1.7; }
   label { display:block; font-size:13px; color:#b5bac1; margin:14px 0 6px; }
-  select, input[type="text"] { display:block; width:100%; max-width:100%; min-width:0; padding:12px; border-radius:10px; border:1px solid #3f4147;
+  select, input[type="text"], textarea { display:block; width:100%; max-width:100%; min-width:0; padding:12px; border-radius:10px; border:1px solid #3f4147;
     background:#1e1f22; color:#f2f3f5; font-size:16px; text-overflow:ellipsis; }
   button, a.btn { display:inline-block; background:#5865f2; color:#fff; border:0; border-radius:10px;
     padding:13px 20px; font-size:16px; font-weight:700; cursor:pointer; text-decoration:none; }
@@ -449,14 +629,17 @@ function adminPageHtml() {
   #msg { white-space:pre-wrap; font-size:14px; line-height:1.6; }
   .ok { color:#57f287; } .err { color:#f04747; }
   img.avatar { width:40px; height:40px; border-radius:50%; vertical-align:middle; }
+  textarea { resize:vertical; min-height:110px; line-height:1.6; font-family:inherit; }
+  .check { display:flex; gap:8px; align-items:flex-start; font-size:14px; color:#dbdee1; margin:14px 0; }
+  .check input { width:20px; height:20px; margin-top:1px; flex:0 0 auto; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card" id="loginCard">
-    <h1>🧮 管理ページ（オーナー専用）</h1>
-    <p class="muted">サイトから /計 の追加稼働データを送れます。追加したデータはそのまま稼働します。<br>
-    Discord公式の認証画面でオーナー本人確認をしてから使えます（セッションは30分）。</p>
+    <h1>🧮 管理ページ（オーナー・サーバー管理者専用）</h1>
+    <p class="muted">サイトから /計 の追加稼働データ（オーナー専用）と、Bot経由のメッセージ送信ができます。<br>
+    Discord公式の認証画面で本人確認をしてから使えます（セッションは30分）。</p>
     <p><a class="btn" id="login" href="#">Discordでログイン</a></p>
     <p id="msg"></p>
   </div>
@@ -475,6 +658,7 @@ function adminPageHtml() {
         <a id="inviteLink" href="#" target="_blank" rel="noopener">Botをサーバーに招待する</a><br>
         <span class="muted">招待できたら、このページを再読み込みしてください。</span>
       </div>
+      <div id="keiForm">
       <label for="type">種類</label>
       <select id="type"></select>
       <p class="muted" id="effect"></p>
@@ -483,12 +667,29 @@ function adminPageHtml() {
       <p class="muted" id="hint"></p>
       <p><button id="add">追加して稼働させる</button></p>
       <p id="msg2"></p>
+      </div>
+      <p class="muted" id="adminNote" hidden>サーバー管理者としてログイン中です。/計 の追加はオーナー専用のため、下の「メッセージ送信」だけ使えます。</p>
     </div>
-    <div class="card">
+    <div class="card" id="listCard">
       <div class="row"><h2 class="grow" style="margin:0">追加済み一覧</h2>
       <button class="sub" id="reload">更新</button></div>
       <p class="muted" id="total"></p>
       <div id="list"></div>
+    </div>
+    <div class="card" id="messageCard">
+      <h2>📨 Botからメッセージ送信</h2>
+      <p class="muted">選んだサーバーのチャンネルへ、Bot名義のEmbedで送ります。送信した管理者の名前とアイコンが表示されます。</p>
+      <label for="msgChannel">送信先チャンネル</label>
+      <select id="msgChannel"></select>
+      <label for="msgTitle">タイトル（任意）</label>
+      <input type="text" id="msgTitle" maxlength="256" placeholder="例: お知らせ" autocomplete="off">
+      <label for="msgContent">メッセージ本文</label>
+      <textarea id="msgContent" maxlength="4000" placeholder="送りたい内容を入力"></textarea>
+      <p class="muted"><span id="msgCount">0</span> / 4000文字</p>
+      <label class="check"><input type="checkbox" id="msgMentions">
+        <span>メンションを有効にする（@everyone なども通知されます。普段はOFFのままがおすすめ）</span></label>
+      <p><button id="sendMsg">Botから送信する</button></p>
+      <p id="msg3"></p>
     </div>
   </div>
 </div>
@@ -537,7 +738,7 @@ function adminPageHtml() {
   function enterMain(username) {
     document.getElementById('loginCard').hidden = true;
     document.getElementById('main').hidden = false;
-    if (username) document.getElementById('who').textContent = username + ' さん（オーナー）';
+    if (username) document.getElementById('who').textContent = username + ' さん';
     loadState();
   }
 
@@ -622,6 +823,24 @@ function adminPageHtml() {
     document.getElementById('add').disabled = !hasGuild;
     guildSel.disabled = !hasGuild;
     typeSel.disabled = !hasGuild;
+    var isOwner = state.isOwner !== false;
+    document.getElementById('keiForm').hidden = !isOwner;
+    document.getElementById('listCard').hidden = !isOwner;
+    document.getElementById('adminNote').hidden = isOwner;
+    if (state.user && state.user.name) {
+      document.getElementById('who').textContent =
+        state.user.name + ' さん（' + (isOwner ? 'オーナー' : 'サーバー管理者') + '）';
+    }
+    var msgChannel = document.getElementById('msgChannel');
+    var prevChannel = msgChannel.value;
+    msgChannel.innerHTML = state.channels.length
+      ? state.channels.map(function (c) {
+          return '<option value="' + esc(c.id) + '"' + (c.canSend ? '' : ' disabled') + '>'
+            + esc(c.name) + (c.canSend ? '' : '（Bot送信権限なし）') + '</option>';
+        }).join('')
+      : '<option value="">（送信できるチャンネルがありません）</option>';
+    if (prevChannel) msgChannel.value = prevChannel;
+    document.getElementById('sendMsg').disabled = !hasGuild || !state.channels.some(function (c) { return c.canSend; });
 
     if (!typeSel.options.length) {
       typeSel.innerHTML = state.types.map(function (t) {
@@ -688,6 +907,41 @@ function adminPageHtml() {
     }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
   };
 
+  var msgContent = document.getElementById('msgContent');
+  msgContent.oninput = function () {
+    document.getElementById('msgCount').textContent = msgContent.value.length;
+  };
+  document.getElementById('sendMsg').onclick = function () {
+    var msg3 = document.getElementById('msg3');
+    var channelId = document.getElementById('msgChannel').value;
+    var content = msgContent.value.trim();
+    if (!guildSel.value) { show(msg3, 'サーバーを選んでください', false); return; }
+    if (!channelId) { show(msg3, '送信先チャンネルを選んでください', false); return; }
+    if (!content) { show(msg3, 'メッセージ本文を入力してください', false); return; }
+    var allowMentions = document.getElementById('msgMentions').checked;
+    if (allowMentions && !confirm('メンションが有効です。@everyone なども通知されます。送信しますか？')) return;
+    var btn = document.getElementById('sendMsg');
+    btn.disabled = true;
+    api('/api/admin/message', {
+      method: 'POST',
+      body: JSON.stringify({
+        guildId: guildSel.value,
+        channelId: channelId,
+        title: document.getElementById('msgTitle').value.trim(),
+        content: content,
+        allowMentions: allowMentions,
+      }),
+    }).then(function (r) {
+      btn.disabled = false;
+      if (!r.data.ok) { show(msg3, r.data.error || '送信できませんでした', false); return; }
+      show(msg3, r.data.message, true);
+      msgContent.value = '';
+      document.getElementById('msgTitle').value = '';
+      document.getElementById('msgMentions').checked = false;
+      document.getElementById('msgCount').textContent = '0';
+    }).catch(function () { btn.disabled = false; show(msg3, '通信エラー', false); });
+  };
+
   function removeEntry(entryId) {
     if (!confirm('この追加データを削除しますか？')) return;
     api('/api/admin/entries/delete', {
@@ -723,7 +977,7 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       return true;
     }
     if (url.pathname === '/api/admin/login' && req.method === 'POST') {
-      await handleLogin(req, res);
+      await handleLogin(req, res, deps);
       return true;
     }
     if (url.pathname === '/api/admin/logout' && req.method === 'POST') {
@@ -731,8 +985,10 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       return true;
     }
     if (url.pathname === '/api/admin/state' && req.method === 'GET') {
-      if (!requireSession(req, res)) return true;
-      sendAdminJson(res, 200, statePayload(deps.client, url.searchParams.get('guildId')));
+      const session = requireSession(req, res);
+      if (!session) return true;
+      if (!isOwnerId(session.uid)) session.guilds = await adminGuildIds(deps.client, session.uid);
+      sendAdminJson(res, 200, statePayload(deps.client, url.searchParams.get('guildId'), session));
       return true;
     }
     if (url.pathname === '/api/admin/entries' && req.method === 'POST') {
@@ -741,6 +997,10 @@ async function handleAdminRoute(req, res, url, deps = {}) {
     }
     if (url.pathname === '/api/admin/entries/delete' && req.method === 'POST') {
       await handleDeleteEntry(req, res, deps);
+      return true;
+    }
+    if (url.pathname === '/api/admin/message' && req.method === 'POST') {
+      await handleSendMessage(req, res, deps);
       return true;
     }
     return false;
