@@ -24,6 +24,10 @@ const { getSettings, saveSettings } = require('./settings');
 const MAX_HISTORY = 50;
 const MAX_STORED_CONTENT = 1000;
 const MAX_ATTACHMENTS = 10;
+const MAX_EMBEDS = 10;
+const MAX_STICKERS = 10;
+const MAX_REACTIONS = 20;
+const MAX_COMPONENTS = 25;
 
 const messageLogCommands = [
   new SlashCommandBuilder()
@@ -94,18 +98,248 @@ function clearHistory(guildId) {
   saveSettings(guildId, { messageHistory: [] });
 }
 
+function collectionValues(value) {
+  if (!value) return [];
+  if (typeof value.values === 'function') {
+    try { return [...value.values()]; } catch { return []; }
+  }
+  return Array.isArray(value) ? value : [];
+}
+
+function httpsUrl(value) {
+  const url = typeof value === 'string' ? value : null;
+  return url && /^https:\/\//i.test(url) ? url : null;
+}
+
 function attachmentList(message) {
-  if (!message || !message.attachments) return [];
-  const values =
-    typeof message.attachments.values === 'function'
-      ? [...message.attachments.values()]
-      : Array.isArray(message.attachments)
-        ? message.attachments
-        : [];
-  return values.slice(0, MAX_ATTACHMENTS).map((a) => ({
-    name: truncate(a.name || '添付ファイル', 100),
-    url: a.url || a.proxyURL || null,
-  })).filter((a) => a.url);
+  return collectionValues(message && message.attachments)
+    .slice(0, MAX_ATTACHMENTS)
+    .map((a) => ({
+      name: truncate(a.name || '添付ファイル', 100),
+      url: httpsUrl(a.url || a.proxyURL),
+      contentType: a.contentType || null,
+      size: Number.isFinite(a.size) ? a.size : null,
+      width: Number.isFinite(a.width) ? a.width : null,
+      height: Number.isFinite(a.height) ? a.height : null,
+      description: a.description ? truncate(a.description, 200) : null,
+      spoiler: Boolean(a.spoiler),
+      ephemeral: Boolean(a.ephemeral),
+      duration: Number.isFinite(a.duration) ? a.duration : null,
+    }))
+    .filter((a) => a.url);
+}
+
+function embedList(message) {
+  return collectionValues(message && message.embeds)
+    .slice(0, MAX_EMBEDS)
+    .map((embed) => {
+      const e = embed && embed.data && typeof embed.data === 'object' ? { ...embed.data, ...embed } : (embed || {});
+      const author = e.author || null;
+      const footer = e.footer || null;
+      const image = e.image || null;
+      const thumbnail = e.thumbnail || null;
+      const video = e.video || null;
+      const provider = e.provider || null;
+      return {
+        title: e.title ? truncate(e.title, 256) : null,
+        description: e.description ? truncate(e.description, 600) : null,
+        url: httpsUrl(e.url),
+        color: Number.isFinite(e.color) ? e.color : null,
+        authorName: author && author.name ? truncate(author.name, 150) : null,
+        authorUrl: author ? httpsUrl(author.url) : null,
+        authorIconUrl: author ? httpsUrl(author.iconURL || author.icon_url) : null,
+        footerText: footer && footer.text ? truncate(footer.text, 200) : null,
+        footerIconUrl: footer ? httpsUrl(footer.iconURL || footer.icon_url) : null,
+        imageUrl: image ? httpsUrl(image.url || image.proxyURL || image.proxy_url) : null,
+        thumbnailUrl: thumbnail ? httpsUrl(thumbnail.url || thumbnail.proxyURL || thumbnail.proxy_url) : null,
+        videoUrl: video ? httpsUrl(video.url || video.proxyURL || video.proxy_url) : null,
+        providerName: provider && provider.name ? truncate(provider.name, 100) : null,
+        timestamp: e.timestamp ? new Date(e.timestamp).toISOString() : null,
+        fields: collectionValues(e.fields).slice(0, 10).map((f) => ({
+          name: truncate(f.name || '項目', 150),
+          value: truncate(f.value || '', 400),
+          inline: Boolean(f.inline),
+        })),
+      };
+    })
+    .filter((e) => e.title || e.description || e.url || e.authorName || e.footerText
+      || e.imageUrl || e.thumbnailUrl || e.videoUrl || e.fields.length > 0);
+}
+
+function stickerList(message) {
+  return collectionValues(message && message.stickers)
+    .slice(0, MAX_STICKERS)
+    .map((s) => ({
+      id: s.id ? String(s.id) : null,
+      name: truncate(s.name || 'スタンプ', 100),
+      description: s.description ? truncate(s.description, 200) : null,
+      tags: s.tags ? truncate(s.tags, 100) : null,
+      formatType: Number.isFinite(s.formatType) ? s.formatType : null,
+      url: httpsUrl(s.url),
+    }));
+}
+
+function reactionList(message) {
+  return collectionValues(message && message.reactions && message.reactions.cache
+    ? message.reactions.cache
+    : message && message.reactions)
+    .slice(0, MAX_REACTIONS)
+    .map((r) => {
+      const emoji = r.emoji || {};
+      return {
+        emojiId: emoji.id ? String(emoji.id) : null,
+        emojiName: truncate(emoji.name || '絵文字', 80),
+        animated: Boolean(emoji.animated),
+        emojiUrl: httpsUrl(emoji.url),
+        count: Number.isFinite(r.count) ? r.count : 0,
+        burstCount: r.countDetails && Number.isFinite(r.countDetails.burst)
+          ? r.countDetails.burst : null,
+        me: Boolean(r.me),
+      };
+    })
+    .filter((r) => r.count > 0);
+}
+
+function componentList(message) {
+  const items = [];
+  const visit = (component) => {
+    if (!component || items.length >= MAX_COMPONENTS) return;
+    const c = component.data && typeof component.data === 'object'
+      ? { ...component.data, ...component } : component;
+    const label = c.label || c.placeholder || null;
+    const options = collectionValues(c.options).slice(0, 10)
+      .map((o) => truncate(o.label || o.value || '', 80)).filter(Boolean);
+    if (label || c.customId || c.custom_id || c.url || options.length > 0) {
+      items.push({
+        type: Number.isFinite(c.type) ? c.type : null,
+        label: label ? truncate(label, 100) : null,
+        customId: c.customId || c.custom_id ? truncate(c.customId || c.custom_id, 100) : null,
+        url: httpsUrl(c.url),
+        emojiName: c.emoji && c.emoji.name ? truncate(c.emoji.name, 80) : null,
+        options,
+      });
+    }
+    for (const child of collectionValues(c.components)) visit(child);
+  };
+  for (const row of collectionValues(message && message.components)) visit(row);
+  return items;
+}
+
+function pollSummary(message) {
+  const poll = message && message.poll;
+  if (!poll) return null;
+  const question = poll.question && (poll.question.text || poll.question);
+  const answers = collectionValues(poll.answers).slice(0, 10).map((a) => ({
+    text: truncate((a && (a.text || (a.pollMedia && a.pollMedia.text))) || '選択肢', 150),
+    voteCount: Number.isFinite(a && a.voteCount) ? a.voteCount : null,
+  }));
+  if (!question && answers.length === 0) return null;
+  return {
+    question: question ? truncate(question, 300) : null,
+    answers,
+    allowMultiselect: Boolean(poll.allowMultiselect),
+    expiresAt: poll.expiresAt ? new Date(poll.expiresAt).toISOString() : null,
+  };
+}
+
+function snapshotList(message) {
+  return collectionValues(message && message.messageSnapshots)
+    .slice(0, 3)
+    .map((snapshot) => {
+      const s = snapshot && snapshot.message ? snapshot.message : snapshot;
+      return {
+        content: s && s.content ? truncate(s.content, 500) : '',
+        attachments: attachmentList(s),
+        embeds: embedList(s),
+        stickers: stickerList(s),
+      };
+    })
+    .filter((s) => s.content || s.attachments.length > 0 || s.embeds.length > 0 || s.stickers.length > 0);
+}
+
+/** 文字以外の内容（添付・Embed・スタンプ等）を表示用に取り出す。 */
+function messageDetails(message) {
+  const stickers = stickerList(message);
+  const interaction = message && (message.interactionMetadata || message.interaction);
+  return {
+    attachments: attachmentList(message),
+    embeds: embedList(message),
+    stickers,
+    stickerCount: stickers.length
+      || (message && message.stickers && typeof message.stickers.size === 'number'
+        ? message.stickers.size : 0),
+    reactions: reactionList(message),
+    components: componentList(message),
+    poll: pollSummary(message),
+    snapshots: snapshotList(message),
+    system: Boolean(message && message.system),
+    messageType: message && Number.isFinite(message.type) ? message.type : null,
+    pinned: Boolean(message && message.pinned),
+    interactionName: interaction && interaction.commandName
+      ? truncate(interaction.commandName, 100) : null,
+  };
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function detailParts(detail) {
+  if (!detail || typeof detail !== 'object') return [];
+  const parts = [];
+  const attachments = asArray(detail.attachments);
+  if (attachments.length > 0) {
+    const names = attachments.map((a) => a && a.name).filter(Boolean).slice(0, 3).join('、');
+    parts.push(`📎 添付ファイル${attachments.length}件${names ? `（${names}${attachments.length > 3 ? ' など' : ''}）` : ''}`);
+  }
+  const embeds = asArray(detail.embeds);
+  if (embeds.length > 0) {
+    const first = embeds[0] || {};
+    const label = first.title || first.authorName || first.description || first.providerName;
+    parts.push(`🖼️ 埋め込み${embeds.length}件${label ? `「${truncate(label, 80)}」` : ''}`);
+  }
+  const stickers = asArray(detail.stickers);
+  const stickerCount = stickers.length || detail.stickerCount || 0;
+  if (stickerCount > 0) {
+    const names = stickers.map((s) => s && s.name).filter(Boolean).slice(0, 3).join('、');
+    parts.push(`🏷️ スタンプ${stickerCount}件${names ? `「${names}」` : ''}`);
+  }
+  if (detail.poll && (detail.poll.question || asArray(detail.poll.answers).length > 0)) {
+    parts.push(`📊 投票${detail.poll.question ? `「${truncate(detail.poll.question, 80)}」` : ''}`);
+  }
+  const snapshots = asArray(detail.snapshots);
+  if (snapshots.length > 0) {
+    const first = snapshots[0] || {};
+    parts.push(`↪️ 転送メッセージ${first.content ? `「${truncate(first.content, 80)}」` : `${snapshots.length}件`}`);
+  }
+  const components = asArray(detail.components);
+  if (components.length > 0) {
+    const labels = components.map((c) => c && c.label).filter(Boolean).slice(0, 3).join('、');
+    parts.push(`🔘 ボタン・メニュー${components.length}件${labels ? `（${labels}）` : ''}`);
+  }
+  const reactions = asArray(detail.reactions);
+  if (reactions.length > 0) {
+    const label = reactions.slice(0, 5)
+      .map((r) => `${r.emojiName || '絵文字'}×${r.count || 0}`).join(' ');
+    parts.push(`💬 リアクション ${label}`);
+  }
+  if (detail.interactionName) parts.push(`⌨️ /${detail.interactionName} の実行結果`);
+  if (detail.system) parts.push('ℹ️ システムメッセージ');
+  return parts;
+}
+
+/**
+ * 表示用の本文。文字があればそのまま、なければ添付・Embed・スタンプ等の
+ * 内容を言葉で表す（空欄や意味の分からない表記にしない）。
+ */
+function summarizeMessage(detail, text) {
+  if (text) return truncate(text, 1024);
+  const parts = detailParts(detail);
+  if (parts.length > 0) return truncate(parts.join('\n'), 1024);
+  if (detail && detail.partial) {
+    return '（内容を取得できませんでした。Bot起動前・古いメッセージの可能性があります）';
+  }
+  return '🫧 文字・添付・埋め込み・スタンプのないメッセージです';
 }
 
 function isOwnMessage(message) {
@@ -115,6 +349,7 @@ function isOwnMessage(message) {
 
 function buildEntry(type, message, extra = {}) {
   const author = message.author || null;
+  const details = messageDetails(message);
   return {
     type, // 'delete' | 'edit'
     at: new Date().toISOString(),
@@ -125,8 +360,9 @@ function buildEntry(type, message, extra = {}) {
     content: truncate(message.content || '', MAX_STORED_CONTENT),
     before: extra.before !== undefined ? truncate(extra.before || '', MAX_STORED_CONTENT) : null,
     after: extra.after !== undefined ? truncate(extra.after || '', MAX_STORED_CONTENT) : null,
-    attachments: attachmentList(message),
-    stickerCount: message.stickers && typeof message.stickers.size === 'number' ? message.stickers.size : 0,
+    // 文字以外の内容も残す（添付のみ・Embedのみ・スタンプ等の表示用）
+    ...details,
+    beforeDetails: extra.beforeMessage ? messageDetails(extra.beforeMessage) : null,
     messageCreatedAt: message.createdAt ? new Date(message.createdAt).toISOString() : null,
     url: message.url || null,
     partial: Boolean(message.partial),
@@ -141,12 +377,73 @@ function formatTime(iso) {
     : date.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' });
 }
 
-function contentOrNote(entry, text) {
-  if (text) return truncate(text, 1024);
-  if (entry.attachments.length > 0) return '（本文なし・添付ファイルのみ）';
-  if (entry.stickerCount > 0) return '（本文なし・スタンプのみ）';
-  if (entry.partial) return '（内容を取得できませんでした。Bot起動前・古いメッセージの可能性があります）';
-  return '（本文なし）';
+function contentOrNote(entry, text, detail) {
+  return summarizeMessage(detail || entry, text);
+}
+
+function formatBytes(size) {
+  if (!Number.isFinite(size)) return null;
+  if (size < 1024) return `${size}B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function attachmentDetailLines(attachments) {
+  return asArray(attachments).map((a) => {
+    const meta = [
+      a.contentType || null,
+      formatBytes(a.size),
+      a.width && a.height ? `${a.width}×${a.height}` : null,
+      a.spoiler ? 'ネタバレ表示' : null,
+      a.description ? `説明: ${a.description}` : null,
+    ].filter(Boolean).join(' / ');
+    return `[${a.name || '添付ファイル'}](${a.url})${meta ? `（${meta}）` : ''}`;
+  });
+}
+
+function embedDetailLines(embeds) {
+  return asArray(embeds).map((e, index) => {
+    const lines = [`**埋め込み${index + 1}**${e.title ? `: ${e.url ? `[${e.title}](${e.url})` : e.title}` : ''}`];
+    if (e.authorName) lines.push(`投稿元: ${e.authorName}`);
+    if (e.description) lines.push(truncate(e.description, 300));
+    for (const field of asArray(e.fields).slice(0, 5)) {
+      lines.push(`${field.name}: ${truncate(field.value, 200)}`);
+    }
+    if (e.imageUrl) lines.push(`画像: ${e.imageUrl}`);
+    if (e.thumbnailUrl) lines.push(`サムネイル: ${e.thumbnailUrl}`);
+    if (e.videoUrl) lines.push(`動画: ${e.videoUrl}`);
+    if (e.footerText) lines.push(`フッター: ${e.footerText}`);
+    return lines.join('\n');
+  });
+}
+
+function otherDetailLines(entry) {
+  const lines = [];
+  const stickers = asArray(entry.stickers);
+  if (stickers.length > 0) {
+    lines.push(stickers.map((s) => (s.url ? `[🏷️ ${s.name}](${s.url})` : `🏷️ ${s.name}`)).join(' '));
+  } else if (entry.stickerCount > 0) {
+    lines.push(`🏷️ スタンプ${entry.stickerCount}件`);
+  }
+  if (entry.poll) {
+    const answers = asArray(entry.poll.answers)
+      .map((a) => `${a.text}${a.voteCount != null ? `（${a.voteCount}票）` : ''}`).join(' / ');
+    lines.push(`📊 投票${entry.poll.question ? `「${entry.poll.question}」` : ''}${answers ? `\n選択肢: ${answers}` : ''}`);
+  }
+  for (const snapshot of asArray(entry.snapshots)) {
+    const parts = detailParts(snapshot);
+    lines.push(`↪️ 転送メッセージ${snapshot.content ? `: ${truncate(snapshot.content, 300)}` : ''}`
+      + `${parts.length > 0 ? `\n${parts.join('\n')}` : ''}`);
+  }
+  const components = asArray(entry.components);
+  if (components.length > 0) {
+    lines.push(`🔘 ${components.map((c) => c.label || c.customId || 'ボタン・メニュー').join('、')}`);
+  }
+  const reactions = asArray(entry.reactions);
+  if (reactions.length > 0) {
+    lines.push(`💬 ${reactions.map((r) => `${r.emojiName}×${r.count}`).join(' ')}`);
+  }
+  return lines;
 }
 
 function entryEmbed(entry) {
@@ -169,13 +466,29 @@ function entryEmbed(entry) {
   if (isDelete) {
     fields.push({ name: '削除された内容', value: contentOrNote(entry, entry.content) });
   } else {
-    fields.push({ name: '編集前', value: contentOrNote(entry, entry.before) });
+    fields.push({
+      name: '編集前',
+      value: contentOrNote(entry, entry.before, entry.beforeDetails || entry),
+    });
     fields.push({ name: '編集後', value: contentOrNote(entry, entry.after) });
   }
-  if (entry.attachments.length > 0) {
+  if (asArray(entry.attachments).length > 0) {
     fields.push({
-      name: '添付ファイル',
-      value: truncate(entry.attachments.map((a) => `[${a.name}](${a.url})`).join('\n'), 1024),
+      name: '📎 添付ファイル',
+      value: truncate(attachmentDetailLines(entry.attachments).join('\n'), 1024),
+    });
+  }
+  if (asArray(entry.embeds).length > 0) {
+    fields.push({
+      name: '🖼️ 埋め込み',
+      value: truncate(embedDetailLines(entry.embeds).join('\n\n'), 1024),
+    });
+  }
+  const otherLines = otherDetailLines(entry);
+  if (otherLines.length > 0) {
+    fields.push({
+      name: 'その他の内容',
+      value: truncate(otherLines.join('\n'), 1024),
     });
   }
   if (!isDelete && entry.url) {
@@ -241,15 +554,29 @@ async function handleMessageDeleteBulk(messages, ctx) {
   }
 }
 
-/** messageUpdate ハンドラ。本文が変わったときだけ記録（埋め込み展開などは除外）。 */
+/** messageUpdate ハンドラ。文字・添付・スタンプ等が変わったときだけ記録（埋め込み展開などは除外）。 */
 async function handleMessageUpdate(oldMessage, newMessage, ctx) {
   if (!newMessage || !newMessage.guild) return;
   if (isOwnMessage(newMessage)) return;
   const before = oldMessage ? oldMessage.content : null;
   const after = newMessage.content;
-  if (before !== null && before !== undefined && before === after) return;
-  if ((before === null || before === undefined) && !after) return;
-  const entry = buildEntry('edit', newMessage, { before: before || '', after: after || '' });
+  const beforeDetails = oldMessage && !oldMessage.partial ? messageDetails(oldMessage) : null;
+  const afterDetails = messageDetails(newMessage);
+  const detailKey = (d) => JSON.stringify(d ? {
+    attachments: asArray(d.attachments).map((a) => a.url),
+    stickers: asArray(d.stickers).map((s) => s.id || s.name),
+    components: asArray(d.components).map((c) => c.label || c.customId),
+    poll: d.poll,
+  } : null);
+  const detailsChanged = Boolean(beforeDetails)
+    && detailKey(beforeDetails) !== detailKey(afterDetails);
+  if (before !== null && before !== undefined && before === after && !detailsChanged) return;
+  if ((before === null || before === undefined) && !after && !detailsChanged) return;
+  const entry = buildEntry('edit', newMessage, {
+    before: before || '',
+    after: after || '',
+    beforeMessage: beforeDetails ? oldMessage : null,
+  });
   if (oldMessage && oldMessage.partial) entry.partial = true;
   await recordEntry(newMessage.guild, entry, ctx);
 }
@@ -261,14 +588,16 @@ function formatHistoryLine(entry) {
   const mainText =
     entry.type === 'delete'
       ? contentOrNote(entry, entry.content)
-      : `前: ${contentOrNote(entry, entry.before)}\n後: ${contentOrNote(entry, entry.after)}`;
-  const attachments =
-    entry.attachments.length > 0
-      ? `\n添付: ${entry.attachments.map((a) => `[${a.name}](${a.url})`).join(' ')}`
-      : '';
+      : `前: ${contentOrNote(entry, entry.before, entry.beforeDetails || entry)}\n後: ${contentOrNote(entry, entry.after)}`;
+  const detailLines = [
+    ...attachmentDetailLines(entry.attachments),
+    ...embedDetailLines(entry.embeds),
+    ...otherDetailLines(entry),
+  ];
+  const details = detailLines.length > 0 ? `\n${detailLines.join('\n')}` : '';
   return truncate(
-    `**${icon}** ${formatTime(entry.at)}｜${author}｜${channel}\n${mainText}${attachments}`,
-    700,
+    `**${icon}** ${formatTime(entry.at)}｜${author}｜${channel}\n${mainText}${details}`,
+    900,
   );
 }
 
@@ -397,9 +726,13 @@ module.exports = {
   handleMessageDelete,
   handleMessageDeleteBulk,
   handleMessageUpdate,
+  // 管理ページのメッセージログ表示でも使う
+  messageDetails,
+  summarizeMessage,
   // テスト用
   getHistory,
   clearHistory,
   buildEntry,
+  formatHistoryLine,
   MAX_HISTORY,
 };
