@@ -1021,8 +1021,10 @@ async function handleScriptAction(req, res, action) {
     // （ファイル自体の上限はscripts側）
     parsed = await readJsonBody(
       req,
-      action === 'upload' || action === 'replace'
-        ? scriptsRunner.MAX_ZIP_BYTES * 2 + 100000
+      action === 'upload-multi'
+        ? 8 * 1024 * 1024
+        : action === 'upload' || action === 'replace'
+          ? scriptsRunner.MAX_ZIP_BYTES * 2 + 100000
         : action === 'update-code' ? 2 * 1024 * 1024 : 20000,
     );
   } catch {
@@ -1032,6 +1034,7 @@ async function handleScriptAction(req, res, action) {
 
   let result;
   if (action === 'upload') result = scriptsRunner.uploadScript(parsed.name, parsed.content, parsed.contentBase64, parsed.options);
+  else if (action === 'upload-multi') result = scriptsRunner.uploadProject(parsed.files, parsed.options);
   else if (action === 'run') result = await scriptsRunner.runScript(parsed.id);
   else if (action === 'stop') result = scriptsRunner.stopScript(parsed.id);
   else if (action === 'delete') result = scriptsRunner.deleteScript(parsed.id);
@@ -2148,7 +2151,7 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       handleScriptsList(req, res);
       return true;
     }
-    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|run|stop|delete|publish|configure|ping|replace|code|update-code|restart|install|install-cancel)$/);
+    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|upload-multi|run|stop|delete|publish|configure|ping|replace|code|update-code|restart|install|install-cancel)$/);
     if (scriptAction && req.method === 'POST') {
       await handleScriptAction(req, res, scriptAction[1]);
       return true;

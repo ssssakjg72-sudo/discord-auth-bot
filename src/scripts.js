@@ -217,7 +217,7 @@ const DANGEROUS_PATTERNS_JS = [
   { re: /\bcluster\b/, label: 'クラスタ（cluster）' },
   { re: /require\s*\(\s*['"](?:node:)?vm['"]\s*\)/, label: 'vmモジュール' },
   { re: /\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\s*\(/, label: 'ファイル削除（fs.rm / unlink 等）' },
-  { re: /process\.env\b/, label: '環境変数の参照（process.env）※PORT / HOST のみ許可。秘密情報は渡していません' },
+  { re: /process\.env\b/, label: '環境変数の参照（process.env）※名前を指定した参照は可。ホストの秘密情報は渡していません' },
   { re: /process\.kill\s*\(/, label: 'プロセス操作（process.kill）' },
   { re: /\beval\s*\(/, label: 'eval' },
   { re: /new\s+Function\s*\(/, label: 'Functionコンストラクタ' },
@@ -232,8 +232,8 @@ const DANGEROUS_PATTERNS_PY = [
   { re: /\bos\s*\.\s*(?:remove|unlink|rmdir|removedirs|rename|renames|replace)\s*\(/, label: 'ファイル削除・移動（os.remove 等）' },
   { re: /\bshutil\s*\.\s*(?:rmtree|move)\s*\(/, label: 'ファイル削除・移動（shutil.rmtree 等）' },
   { re: /\.\s*(?:unlink|rmdir)\s*\(/, label: 'ファイル削除（pathlib の unlink / rmdir 等）' },
-  { re: /\bos\s*\.\s*(?:environ|getenv)\b/, label: '環境変数の参照（os.environ / os.getenv）※PORT / HOST のみ許可。秘密情報は渡していません' },
-  { re: /\benviron\s*(?:\.|\[)/, label: '環境変数の参照（environ）※PORT / HOST のみ許可' },
+  { re: /\bos\s*\.\s*(?:environ|getenv)\b/, label: '環境変数の参照（os.environ / os.getenv）※名前を指定した参照は可。ホストの秘密情報は渡していません' },
+  { re: /\benviron\s*(?:\.|\[)/, label: '環境変数の参照（environ）※名前を指定した参照は可' },
   { re: /\bos\s*\.\s*kill\s*\(/, label: 'プロセス操作（os.kill）' },
   { re: /\b(?:eval|exec|compile)\s*\(/, label: 'eval / exec / compile' },
   { re: /__import__\s*\(/, label: '__import__' },
@@ -243,19 +243,21 @@ const DANGEROUS_PATTERNS_PY = [
 /** PORT / HOST の参照だけはWebアプリ用に許可するので、チェック前に取り除く */
 function sanitizeForScan(content, type) {
   let body = String(content);
+  // 子プロセスの環境変数は最小限＋オーナーがそのスクリプト用に入力した値だけ
+  // なので、名前を指定した参照（DISCORD_TOKEN等）は許可する。
+  // 全体を丸ごと取り出す形（process.env / os.environ そのもの）は引き続きブロック。
   if (type === 'javascript') {
     body = body
-      .replace(/process\.env\s*\.\s*(?:PORT|HOST)\b/g, '0')
-      .replace(/process\.env\s*\[\s*['"](?:PORT|HOST)['"]\s*\]/g, '0')
-      // const { PORT, HOST } = process.env の形（PORT/HOSTだけのとき）
-      .replace(/\{\s*(?:PORT|HOST)(?:\s*:\s*[A-Za-z_$][\w$]*)?(?:\s*=\s*[^,}]+)?(?:\s*,\s*(?:PORT|HOST)(?:\s*:\s*[A-Za-z_$][\w$]*)?(?:\s*=\s*[^,}]+)?)*\s*\}\s*=\s*process\.env\b/g, '0');
+      .replace(/process\.env\s*\.\s*[A-Za-z_$][\w$]*/g, '0')
+      .replace(/process\.env\s*\[\s*['"][A-Za-z_][\w]*['"]\s*\]/g, '0')
+      .replace(/\{[^}]*\}\s*=\s*process\.env\b/g, '0');
   } else if (type === 'python') {
     body = body
-      .replace(/\bos\s*\.\s*(?:environ\s*\.\s*get|getenv)\s*\(\s*['"](?:PORT|HOST)['"]\s*(?:,[^)]*)?\)/g, '0')
-      .replace(/\bos\s*\.\s*environ\s*\[\s*['"](?:PORT|HOST)['"]\s*\]/g, '0')
-      .replace(/\benviron\s*\.\s*get\s*\(\s*['"](?:PORT|HOST)['"]\s*(?:,[^)]*)?\)/g, '0')
-      .replace(/\benviron\s*\[\s*['"](?:PORT|HOST)['"]\s*\]/g, '0')
-      .replace(/\bgetenv\s*\(\s*['"](?:PORT|HOST)['"]\s*(?:,[^)]*)?\)/g, '0');
+      .replace(/\bos\s*\.\s*(?:environ\s*\.\s*get|getenv)\s*\(\s*['"][A-Za-z_][\w]*['"]\s*(?:,[^)]*)?\)/g, '0')
+      .replace(/\bos\s*\.\s*environ\s*\[\s*['"][A-Za-z_][\w]*['"]\s*\]/g, '0')
+      .replace(/\benviron\s*\.\s*get\s*\(\s*['"][A-Za-z_][\w]*['"]\s*(?:,[^)]*)?\)/g, '0')
+      .replace(/\benviron\s*\[\s*['"][A-Za-z_][\w]*['"]\s*\]/g, '0')
+      .replace(/\bgetenv\s*\(\s*['"][A-Za-z_][\w]*['"]\s*(?:,[^)]*)?\)/g, '0');
   }
   return body;
 }
@@ -587,6 +589,13 @@ function checkJsSyntax(body, ext, selection) {
  * - ファイル数・各サイズ・合計サイズ上限（展開後サイズで判定＝Zip爆弾対策）
  * - 対応圧縮: 無圧縮(0) / Deflate(8) のみ。暗号化Zipは不可
  */
+/** Macで作ったZipに入るメタデータ（__MACOSX配下・.DS_Store・._*）か */
+function isMacMetadata(name) {
+  const segments = String(name || '').replace(/\\/g, '/').split('/');
+  const base = segments[segments.length - 1] || '';
+  return segments.includes('__MACOSX') || base === '.DS_Store' || base.startsWith('._');
+}
+
 function parseZip(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 22) {
     return { error: 'Zipファイルとして読み取れませんでした' };
@@ -603,10 +612,6 @@ function parseZip(buffer) {
   if (totalEntries === 0xffff || cdOffset === 0xffffffff) {
     return { error: 'Zip64形式は未対応です。通常のZipで圧縮し直してください' };
   }
-  if (totalEntries > MAX_ZIP_FILES) {
-    return { error: `Zip内のファイルが多すぎます（上限${MAX_ZIP_FILES}件）` };
-  }
-
   const entries = [];
   let pos = cdOffset;
   let totalBytes = 0;
@@ -626,6 +631,9 @@ function parseZip(buffer) {
     const rawName = buffer.toString('utf8', pos + 46, pos + 46 + nameLen);
     pos += 46 + nameLen + extraLen + commentLen;
 
+    // Macのメタデータ（__MACOSX配下・.DS_Store・._*）は無視して展開する
+    // （件数・サイズ上限にも数えない。単一トップフォルダ判定も狂わない）
+    if (isMacMetadata(rawName)) continue;
     if (flags & 0x1) return { error: 'パスワード付きZipは未対応です' };
     if (compSize === 0xffffffff || rawSize === 0xffffffff || localOffset === 0xffffffff) {
       return { error: 'Zip64形式は未対応です。通常のZipで圧縮し直してください' };
@@ -643,9 +651,6 @@ function parseZip(buffer) {
       return { error: `Zip内のシンボリックリンクは使えません: ${rawName}` };
     }
     if (isDir) continue;
-    // macOSのメタデータ等は無視
-    if (normalized.startsWith('__MACOSX/') || normalized.endsWith('/.DS_Store')
-      || normalized === '.DS_Store') continue;
     const ext = path.posix.extname(normalized).toLowerCase();
     if (BLOCKED_EXTS.has(ext)) {
       return { error: `Zip内に実行ファイルが含まれているためアップロードできません: ${rawName}` };
@@ -794,6 +799,7 @@ function loadMeta() {
         lastInstall: s.lastInstall || null,
         lastInstallLogs: Array.isArray(s.lastInstallLogs) ? s.lastInstallLogs.slice(-MAX_LOG_LINES) : [],
         public: s.kind === 'bot' ? false : Boolean(s.public),
+        envVars: s.envVars && typeof s.envVars === 'object' ? s.envVars : {},
       }));
     }
   } catch { /* なければ空 */ }
@@ -1038,6 +1044,20 @@ function pythonToolFor(pyRuntime) {
   };
 }
 
+/** 読み上げBot等で要る ffmpeg / ffprobe の有無（前提ツール表示用） */
+function mediaToolsInfo() {
+  const ffmpeg = probeTool('ffmpeg', findInPath('ffmpeg'), ['-version']);
+  const ffprobe = probeTool('ffprobe', findInPath('ffprobe'), ['-version']);
+  return {
+    ffmpeg: { available: ffmpeg.available, version: ffmpeg.version },
+    ffprobe: { available: ffprobe.available, version: ffprobe.version },
+    message: ffmpeg.available
+      ? null
+      : 'この環境にはffmpegが見つかりません。Discordのボイス再生（読み上げBot等）にはffmpegが必要です。'
+        + 'RenderのNode環境には通常ffmpegが入っていますが、無い場合は環境にffmpegを入れてください',
+  };
+}
+
 function readTextIfExists(filePath, maxBytes = 256 * 1024) {
   try {
     const stat = fs.statSync(filePath);
@@ -1157,6 +1177,12 @@ function parsePipDeps(rootDir, script) {
     warnings.push(`pyproject.toml の requires-python（${requiresPython}）を、選択中の`
       + `${resolved.runtime.label} が満たしていません。動かない場合はPythonバージョンを変えてください`);
   }
+  if (packages.some((pkg) => /^(discord\.py|discord)$/i.test(pkg.name))) {
+    warnings.push('discord.py[voice]等のボイス機能にはffmpegも必要です（一覧の前提ツールで有無を確認できます）。'
+      + 'VOICEVOXを使う場合はVOICEVOXエンジン（127.0.0.1:50021等）が別途動いている必要があります。'
+      + 'このサーバー内ではVOICEVOXは起動しないため、外部サーバーのURLを環境変数VOICEVOX_URLで渡すか、'
+      + 'gTTS等の無料TTSへの切り替えを検討してください');
+  }
   const hash = sha256(JSON.stringify({
     req: raw.replace(/\r\n/g, '\n').trim(),
     python: resolved.runtime ? resolved.runtime.version : (script.pythonVersion || 'auto'),
@@ -1190,6 +1216,7 @@ function depsInfo(script) {
     autoInstall: script.autoInstall !== false,
     lastInstall: script.lastInstall || null,
     installLogs: script.lastInstallLogs || [],
+    mediaTools: mediaToolsInfo(),
   };
   if (!script || script.type !== 'zip') return empty;
   const rootDir = projectRootPath(script);
@@ -1212,6 +1239,7 @@ function depsInfo(script) {
     autoInstall: script.autoInstall !== false,
     lastInstall: script.lastInstall || null,
     installLogs: entry ? entry.logs.slice(-MAX_LOG_LINES) : (script.lastInstallLogs || []),
+    mediaTools: mediaToolsInfo(),
   };
 }
 
@@ -1390,8 +1418,10 @@ async function performInstall(script, entry, snapshot) {
       }
       if (result.error) {
         failure = result.error
-          + '（ソース配布のみのパッケージは安全のためインストールできません。'
-          + 'wheelがあるバージョンを指定してください）';
+          + '（安全のためwheelのみ許可しています。ソース配布のみのパッケージや、'
+          + 'このPythonバージョン向けwheelが無いバージョンは入りません。'
+          + 'wheelがあるバージョンを指定するか、Pythonバージョンを変えてください。'
+          + 'discord.py[voice]・gTTS・aiohttp等は通常wheelで入ります）';
       } else {
         const size = directorySize(venvDir, DEPS_MAX_BYTES);
         if (size > DEPS_MAX_BYTES) {
@@ -1565,6 +1595,7 @@ function publicScript(script) {
     runtimeAvailable: !runtimeKind || Boolean(resolved.runtime),
     autoRestart: Boolean(script.autoRestart),
     autoInstall: script.autoInstall !== false,
+    envVarNames: Object.keys(script.envVars || {}),
     // 依存パッケージ（package.json / requirements.txt）の状態と前提ツール
     deps: depsInfo(script),
     restartCount: run ? (run.restartCount || 0) : 0,
@@ -1647,12 +1678,111 @@ function listScripts() {
  * 置き換え時に元のファイルが壊れない）。
  * Zipは contentBase64（バイナリ）で受け取る。
  */
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const ENV_RESERVED = new Set(['PORT', 'HOST', 'PATH', 'HOME', 'NODE_ENV', 'NODE_PATH',
+  'PYTHONPATH', 'PYTHONHOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH']);
+
+/** スクリプトごとの環境変数（トークン等）の検証。値は画面・APIへ返さない */
+function validateEnvVars(input) {
+  if (input === undefined || input === null) return { envVars: undefined };
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    return { error: '環境変数の形式が正しくありません' };
+  }
+  const entries = Object.entries(input);
+  if (entries.length > 20) return { error: '環境変数は20件までです' };
+  const envVars = {};
+  for (const [name, value] of entries) {
+    if (!ENV_NAME_RE.test(name) || ENV_RESERVED.has(name)) {
+      return { error: `使えない環境変数名です: ${name}` };
+    }
+    const text = String(value ?? '');
+    if (text.length > 4000) return { error: `環境変数 ${name} の値が長すぎます` };
+    if (text) envVars[name] = text;
+  }
+  return { envVars };
+}
+
+/**
+ * プロジェクト（Zip展開後／複数ファイル）の共通検証。
+ * files: [{name, data(Buffer)}]（Macメタデータは除去済み）
+ */
+function prepareProjectFiles(files, totalBytes, kind, nodeVersion, pythonVersion) {
+  const parsed = { files, totalBytes };
+  const detected = detectZipEntry(parsed.files);
+  if (detected.error) return { error: detected.error };
+  if (kind === 'bot' && detected.entryType === 'html') {
+    return { error: '入口がHTMLの静的サイトはWebサイト用のみです。Bot用にはJS/TS/Pythonが入口のプロジェクトを選んでください' };
+  }
+  // プロジェクト内のコードファイルは全部危険チェックする
+  for (const file of parsed.files) {
+    const fileInfo = typeOfName(file.name);
+    if (!fileInfo || !['javascript', 'typescript', 'python'].includes(fileInfo.type)) continue;
+    const dangerous = scanDangerous(file.data.toString('utf8'), fileInfo.type);
+    if (dangerous.length > 0) {
+      return {
+        error: `危険な操作が含まれているためアップロードできません（${file.name}）: ${dangerous.join('、')}`,
+        dangerous,
+      };
+    }
+  }
+  // エントリーポイントの構文チェック
+  const entryFile = parsed.files.find(
+    (f) => f.name === (detected.root + detected.entry),
+  );
+  if (entryFile && (detected.entryType === 'javascript' || detected.entryType === 'typescript')) {
+    const syntaxError = checkJsSyntax(
+      entryFile.data.toString('utf8'), path.posix.extname(detected.entry).toLowerCase(), nodeVersion,
+    );
+    if (syntaxError) return { error: syntaxError };
+  } else if (entryFile && detected.entryType === 'python') {
+    const syntaxError = checkPythonSyntax(entryFile.data.toString('utf8'), pythonVersion);
+    if (syntaxError) return { error: syntaxError };
+  }
+  return {
+    size: parsed.totalBytes,
+    root: detected.root,
+    entry: detected.entry,
+    entryType: detected.entryType,
+    fileCount: parsed.files.length,
+    commit(target) {
+      // 一時フォルダへ展開してから入れ替える（失敗時は元のまま）
+      ensureDirs();
+      const destBase = projectPath(target.id);
+      const tmpBase = path.join(FILES_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+      fs.mkdirSync(tmpBase, { recursive: true });
+      try {
+        for (const file of parsed.files) {
+          const dest = path.join(tmpBase, file.name);
+          if (!dest.startsWith(tmpBase + path.sep)) {
+            throw new Error(`不正なパスです: ${file.name}`);
+          }
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, file.data);
+        }
+        const backup = `${destBase}.bak-${crypto.randomBytes(4).toString('hex')}`;
+        const hadDest = fs.existsSync(destBase);
+        if (hadDest) fs.renameSync(destBase, backup);
+        try {
+          fs.renameSync(tmpBase, destBase);
+        } catch (err) {
+          if (hadDest) fs.renameSync(backup, destBase);
+          throw err;
+        }
+        if (hadDest) fs.rmSync(backup, { recursive: true, force: true });
+      } catch (err) {
+        try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* 無視 */ }
+        throw new Error(`プロジェクトを保存できませんでした: ${err.message}`);
+      }
+    },
+  };
+
+}
+
 function prepareContent(fileName, info, content, contentBase64, kind, nodeVersion, pythonVersion) {
   // 静的HTML/ファイルはWebサイト用のみ（Bot用にはできない）
   if (kind === 'bot' && (info.type === 'html' || info.type === 'static')) {
     return { error: 'HTML・静的ファイルはWebサイト用のみです。Bot用にはJS/TS/Python/Zipコードを選んでください' };
   }
-
   if (info.type === 'zip') {
     const buffer = Buffer.from(String(contentBase64 || ''), 'base64');
     if (!buffer.length) return { error: 'Zipファイルが空です' };
@@ -1661,73 +1791,7 @@ function prepareContent(fileName, info, content, contentBase64, kind, nodeVersio
     }
     const parsed = parseZip(buffer);
     if (parsed.error) return { error: parsed.error };
-    const detected = detectZipEntry(parsed.files);
-    if (detected.error) return { error: detected.error };
-    if (kind === 'bot' && detected.entryType === 'html') {
-      return { error: '入口がHTMLの静的サイトはWebサイト用のみです。Bot用にはJS/TS/Pythonが入口のZipを選んでください' };
-    }
-    // Zip内のコードファイルは全部危険チェックする
-    for (const file of parsed.files) {
-      const fileInfo = typeOfName(file.name);
-      if (!fileInfo || !['javascript', 'typescript', 'python'].includes(fileInfo.type)) continue;
-      const dangerous = scanDangerous(file.data.toString('utf8'), fileInfo.type);
-      if (dangerous.length > 0) {
-        return {
-          error: `危険な操作が含まれているためアップロードできません（${file.name}）: ${dangerous.join('、')}`,
-          dangerous,
-        };
-      }
-    }
-    // エントリーポイントの構文チェック
-    const entryFile = parsed.files.find(
-      (f) => f.name === (detected.root + detected.entry),
-    );
-    if (entryFile && (detected.entryType === 'javascript' || detected.entryType === 'typescript')) {
-      const syntaxError = checkJsSyntax(
-        entryFile.data.toString('utf8'), path.posix.extname(detected.entry).toLowerCase(), nodeVersion,
-      );
-      if (syntaxError) return { error: syntaxError };
-    } else if (entryFile && detected.entryType === 'python') {
-      const syntaxError = checkPythonSyntax(entryFile.data.toString('utf8'), pythonVersion);
-      if (syntaxError) return { error: syntaxError };
-    }
-    return {
-      size: parsed.totalBytes,
-      root: detected.root,
-      entry: detected.entry,
-      entryType: detected.entryType,
-      fileCount: parsed.files.length,
-      commit(target) {
-        // 一時フォルダへ展開してから入れ替える（失敗時は元のまま）
-        ensureDirs();
-        const destBase = projectPath(target.id);
-        const tmpBase = path.join(FILES_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
-        fs.mkdirSync(tmpBase, { recursive: true });
-        try {
-          for (const file of parsed.files) {
-            const dest = path.join(tmpBase, file.name);
-            if (!dest.startsWith(tmpBase + path.sep)) {
-              throw new Error(`不正なパスです: ${file.name}`);
-            }
-            fs.mkdirSync(path.dirname(dest), { recursive: true });
-            fs.writeFileSync(dest, file.data);
-          }
-          const backup = `${destBase}.bak-${crypto.randomBytes(4).toString('hex')}`;
-          const hadDest = fs.existsSync(destBase);
-          if (hadDest) fs.renameSync(destBase, backup);
-          try {
-            fs.renameSync(tmpBase, destBase);
-          } catch (err) {
-            if (hadDest) fs.renameSync(backup, destBase);
-            throw err;
-          }
-          if (hadDest) fs.rmSync(backup, { recursive: true, force: true });
-        } catch (err) {
-          try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* 無視 */ }
-          throw new Error(`Zipを展開できませんでした: ${err.message}`);
-        }
-      },
-    };
+    return prepareProjectFiles(parsed.files, parsed.totalBytes, kind, nodeVersion, pythonVersion);
   }
 
   const body = String(content ?? '');
@@ -1810,7 +1874,12 @@ function uploadScript(name, content, contentBase64, options) {
     fileName, info, content, contentBase64, kind, nodeVersion, pythonVersion,
   );
   if (prepared.error) return { ok: false, error: prepared.error, dangerous: prepared.dangerous };
+  const envCheck = validateEnvVars(opts.envVars);
+  if (envCheck.error) return { ok: false, error: envCheck.error };
+  return createScript(fileName, info, prepared, kind, nodeVersion, pythonVersion, opts, envCheck.envVars);
+}
 
+function createScript(fileName, info, prepared, kind, nodeVersion, pythonVersion, opts, envVars) {
   ensureDirs();
   const id = crypto.randomBytes(8).toString('hex');
   const script = {
@@ -1823,6 +1892,7 @@ function uploadScript(name, content, contentBase64, options) {
     pythonVersion,
     autoRestart: kind === 'bot' && Boolean(opts.autoRestart),
     autoInstall: opts.autoInstall !== false,
+    envVars: envVars || {},
     depsState: {},
     lastInstall: null,
     lastInstallLogs: [],
@@ -1850,6 +1920,80 @@ function uploadScript(name, content, contentBase64, options) {
     console.warn('スクリプト一覧の保存に失敗しました:', err.message);
   }
   return { ok: true, script: publicScript(script) };
+}
+
+/**
+ * 複数ファイル（main.py＋requirements.txt等）を1つのプロジェクトとして
+ * アップロードする。Zipと同じ保存形式・入口検出・依存インストールが効く。
+ * filesInput: [{name, content?, contentBase64?}]（相対パス可）
+ */
+function uploadProject(filesInput, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const kind = opts.kind === 'bot' ? 'bot' : 'web';
+  const nodeVersion = normalizeRuntimeSelection('node', opts.nodeVersion);
+  const pythonVersion = normalizeRuntimeSelection('python', opts.pythonVersion);
+  if (!nodeVersion || !pythonVersion) {
+    return { ok: false, error: 'ランタイムバージョンの指定が正しくありません（例: auto / node-22 / python-3.11）' };
+  }
+  if (!Array.isArray(filesInput) || filesInput.length < 2) {
+    return { ok: false, error: '複数ファイルを選んでください（1ファイルだけの場合は通常アップロードになります）' };
+  }
+  if (scripts.length >= MAX_SCRIPTS) {
+    return { ok: false, error: `保存できるのは${MAX_SCRIPTS}件までです。不要なファイルを削除してください` };
+  }
+  const envCheck = validateEnvVars(opts.envVars);
+  if (envCheck.error) return { ok: false, error: envCheck.error };
+
+  const files = [];
+  const seen = new Set();
+  let totalBytes = 0;
+  for (const item of filesInput) {
+    const rawName = String((item && item.name) || '').replace(/\\/g, '/').trim();
+    if (!rawName || isMacMetadata(rawName)) continue; // Macメタデータは無視
+    if (rawName.startsWith('/') || /^[a-zA-Z]:/.test(rawName)
+      || rawName.split('/').some((seg) => seg === '..' || seg === '')) {
+      return { ok: false, error: `不正なファイル名です: ${rawName}` };
+    }
+    if (seen.has(rawName)) return { ok: false, error: `同じファイルが重複しています: ${rawName}` };
+    seen.add(rawName);
+    const ext = path.posix.extname(rawName).toLowerCase();
+    if (ext === '.zip') {
+      return { ok: false, error: 'Zipは複数ファイルに混ぜられません。Zip単体でアップロードしてください' };
+    }
+    if (BLOCKED_EXTS.has(ext)) {
+      return { ok: false, error: `実行ファイルはアップロードできません: ${rawName}` };
+    }
+    if (path.posix.basename(rawName) === '.env') {
+      return { ok: false, error: '.env ファイルは秘密情報保護のためアップロードできません。トークン等は環境変数入力欄を使ってください' };
+    }
+    const data = item.contentBase64
+      ? Buffer.from(String(item.contentBase64), 'base64')
+      : Buffer.from(String(item.content ?? ''), 'utf8');
+    if (!data.length) return { ok: false, error: `ファイルが空です: ${rawName}` };
+    if (data.length > MAX_ZIP_FILE_BYTES) {
+      return { ok: false, error: `ファイルが大きすぎます: ${rawName}（上限${Math.round(MAX_ZIP_FILE_BYTES / 1024 / 1024)}MB）` };
+    }
+    totalBytes += data.length;
+    if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+      return { ok: false, error: `合計サイズが大きすぎます（上限${Math.round(MAX_ZIP_TOTAL_BYTES / 1024 / 1024)}MB）` };
+    }
+    files.push({ name: rawName, data });
+    if (files.length > MAX_ZIP_FILES) {
+      return { ok: false, error: `ファイルが多すぎます（上限${MAX_ZIP_FILES}件）` };
+    }
+  }
+  if (files.length < 2) {
+    return { ok: false, error: '有効なファイルが2件以上必要です（Macのメタデータ等は除きます）' };
+  }
+  const prepared = prepareProjectFiles(files, totalBytes, kind, nodeVersion, pythonVersion);
+  if (prepared.error) return { ok: false, error: prepared.error, dangerous: prepared.dangerous };
+  const entryBase = path.posix.basename(prepared.entry || files[0].name);
+  const projectName = String(opts.projectName || '').trim().slice(0, 80)
+    || `${entryBase} ほか${files.length - 1}ファイル`;
+  return createScript(
+    projectName, { type: 'zip', ext: '.zip' }, prepared,
+    kind, nodeVersion, pythonVersion, opts, envCheck.envVars,
+  );
 }
 
 /**
@@ -2275,10 +2419,15 @@ async function spawnInto(script, entry) {
   // 環境変数は最小限だけ。BOT_TOKEN等の秘密情報は渡さない。
   // PORT / HOST はWebアプリ用（コード側は process.env.PORT / os.getenv("PORT") で読める）。
   const baseEnv = {
+    // オーナーがこのスクリプト用に入力した環境変数（DISCORD_TOKEN等）。
+    // ホスト側の秘密情報は含めない。予約名は下の固定値で上書きされる。
+    ...(script.envVars || {}),
     NODE_ENV: 'production',
     TZ: process.env.TZ || 'Asia/Tokyo',
     LANG: 'C.UTF-8',
     HOME: work,
+    // ffmpeg等（読み上げBotのボイス再生）を子プロセスから見つけられるように
+    PATH: '/usr/local/bin:/usr/bin:/bin',
     PORT: String(port),
     HOST: '127.0.0.1',
   };
@@ -2564,6 +2713,17 @@ function configureScript(id, options) {
   script.kind = nextKind;
   script.nodeVersion = nodeVersion;
   script.pythonVersion = pythonVersion;
+  if (opts.envVars !== undefined) {
+    const envCheck = validateEnvVars(opts.envVars);
+    if (envCheck.error) return { ok: false, error: envCheck.error };
+    // 空文字で送られた名前は削除、それ以外は上書き（既存の他は保持）
+    const merged = { ...(script.envVars || {}) };
+    for (const [name, value] of Object.entries(opts.envVars || {})) {
+      if (String(value ?? '')) merged[name] = String(value);
+      else delete merged[name];
+    }
+    script.envVars = merged;
+  }
   if (opts.autoRestart !== undefined) script.autoRestart = Boolean(opts.autoRestart);
   if (opts.autoInstall !== undefined) script.autoInstall = Boolean(opts.autoInstall);
   if (nextKind !== 'bot') {
@@ -2879,6 +3039,9 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
 module.exports = {
   listScripts,
   uploadScript,
+  uploadProject,
+  isMacMetadata,
+  mediaToolsInfo,
   replaceScript,
   getScriptCode,
   updateScriptCode,

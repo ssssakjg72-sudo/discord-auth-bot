@@ -132,13 +132,13 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <label class="check"><input type="checkbox" id="autoRestart"> 🤖 Bot用: クラッシュしたら自動再起動する（手動停止時は再起動しません）</label>
       <label class="check"><input type="checkbox" id="autoInstall" checked> 📦 依存パッケージを起動前に自動インストールする（Zip内の package.json / requirements.txt）</label>
       <p class="muted">インストールと前提ツール: Botを動かすときは、Zipのルートに <strong>package.json</strong>（dependenciesに discord.js 等）または <strong>requirements.txt</strong>（discord.py 等）を入れてアップロードしてください。一覧に依存パッケージと前提ツール（選択したNode/Python・npm・pip/venv）が表示され、「📦 インストール」ボタン、または自動インストールONなら起動前に自動で入れてから起動します。インストール先はそのプロジェクトフォルダ内（node_modules / .venv）だけです。安全のため npm はライフサイクルスクリプト無効（--ignore-scripts、devDependenciesは入りません）、pip はwheelのみ（--only-binary、ソースビルドが必要なものは入りません）。file:/git:/URL指定は使えません。Node/Pythonバージョンは上の選択欄で合わせてください（engines / requires-python を満たさない場合は警告が出ます）。</p>
-      <label for="file">コードファイル（単体コード256KB・静的ファイル1MB・Zip 2MBまで）</label>
+      <label for="file">コードファイル（複数選択可: main.py＋requirements.txt等をまとめて1プロジェクトに。単体コード256KB・静的ファイル1MB・Zip 2MB・複数合計5MBまで）</label>
       <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="ファイルをドラッグ＆ドロップ、またはクリックして選択">
         <div class="big">🪽</div>
         <p style="margin:8px 0 2px;font-weight:700">ここにファイルをドラッグ＆ドロップ</p>
-        <p class="muted" style="margin:0">またはクリックして選択（JS / TS / Python / HTML / CSS / JSON / Zip）</p>
+        <p class="muted" style="margin:0">またはクリックして選択（複数ファイルまとめて可。JS / TS / Python / HTML / CSS / JSON / Zip。MacのZip内 __MACOSX・.DS_Store・._ファイルは自動で無視します）</p>
         <p class="muted" id="fileName" style="margin:8px 0 0"></p>
-        <input type="file" id="file" accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.zip">
+        <input type="file" id="file" multiple accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.toml,.zip">
       </div>
       <div class="preview" id="preview" hidden>
         <label>プレビュー</label>
@@ -150,8 +150,20 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <input type="text" id="pasteName" placeholder="例: my-bot.js / app.ts / main.py / page.html / data.json" autocomplete="off">
       <label for="pasteCode">コード（JS/TSはrequire('discord.js')等のBot同梱ライブラリ可。依存パッケージが要るBotはpackage.json/requirements.txt入りZipで。Zipはファイル選択から）</label>
       <textarea id="pasteCode" placeholder="console.log('hello');"></textarea>
+      <label for="envToken">環境変数 DISCORD_TOKEN（Bot用・任意。コードに直書きせずここから渡せます）</label>
+      <input type="password" id="envToken" placeholder="Botトークン（入力した場合だけそのスクリプトに渡します）" autocomplete="off">
+      <label for="envVoicevox">環境変数 VOICEVOX_URL（読み上げBot用・任意）</label>
+      <input type="text" id="envVoicevox" placeholder="例: http://127.0.0.1:50021（VOICEVOXエンジンが別途動いている場合のみ）" autocomplete="off">
       <p><button id="upload">アップロード</button></p>
       <p id="msg2"></p>
+      <h2 style="margin-top:20px">🔊 サンプル読み上げBot（discord.py）</h2>
+      <p class="muted">ボイスチャンネルでテキストを読み上げるサンプルです。トークンを入力してボタンを押すと、main.py＋requirements.txt（discord.py[voice]・gTTS・aiohttp）のプロジェクトを作成します（Bot用・自動インストールON）。起動後、Discordで <strong>!join</strong>（参加）／<strong>!leave</strong>（退出）。参加中はそのテキストチャンネルのメッセージを読み上げます。<br>
+      音声再生には <strong>ffmpeg</strong> が必要です（一覧の前提ツールに有無が表示されます）。<strong>VOICEVOX</strong> はエンジンが外部サーバーで別途動いている必要があります（このサーバー内では起動しません。127.0.0.1:50021 はこのサーバー自身を指すため、VOICEVOXを同じ環境で動かしていない限り使えません）。VOICEVOX_URLを空にすると無料TTSの <strong>gTTS</strong> で読み上げます（インターネット接続が必要）。</p>
+      <label for="sampleToken">Botトークン（環境変数として渡します。コードには書きません）</label>
+      <input type="password" id="sampleToken" placeholder="Discord Botトークン" autocomplete="off">
+      <label for="sampleVoicevox">VOICEVOX_URL（任意。空ならgTTS）</label>
+      <input type="text" id="sampleVoicevox" placeholder="例: https://your-voicevox.example.com" autocomplete="off">
+      <p><button id="sampleTts" type="button">🔊 読み上げBotを作成</button></p>
     </div>
 
     <div class="card">
@@ -192,6 +204,8 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   var editorId = null;
   var editorDirty = false;
   var logMode = 'run'; // 'run' | 'install'
+  var SAMPLE_TTS_MAIN = "import asyncio\\nimport io\\nimport os\\n\\nimport aiohttp\\nimport discord\\nfrom gtts import gTTS\\n\\nTOKEN = os.getenv(\\"DISCORD_TOKEN\\", \\"\\")\\nVOICEVOX_URL = os.getenv(\\"VOICEVOX_URL\\", \\"\\").rstrip(\\"/\\")\\nVOICEVOX_SPEAKER = int(os.getenv(\\"VOICEVOX_SPEAKER\\", \\"1\\") or \\"1\\")\\n\\nintents = discord.Intents.default()\\nintents.message_content = True\\nintents.voice_states = True\\nclient = discord.Client(intents=intents)\\nqueues = {}\\nread_channels = {}\\n\\n\\nasync def synth_voicevox(text):\\n    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:\\n        async with session.post(\\n            VOICEVOX_URL + \\"/audio_query\\",\\n            params={\\"text\\": text, \\"speaker\\": VOICEVOX_SPEAKER},\\n        ) as resp:\\n            resp.raise_for_status()\\n            query = await resp.json()\\n        async with session.post(\\n            VOICEVOX_URL + \\"/synthesis\\",\\n            params={\\"speaker\\": VOICEVOX_SPEAKER},\\n            json=query,\\n        ) as resp:\\n            resp.raise_for_status()\\n            return await resp.read()\\n\\n\\ndef synth_gtts(text):\\n    buf = io.BytesIO()\\n    gTTS(text=text[:200], lang=\\"ja\\").write_to_fp(buf)\\n    return buf.getvalue()\\n\\n\\nasync def play_next(guild):\\n    queue = queues.get(guild.id)\\n    voice = guild.voice_client\\n    if not queue or not voice or not voice.is_connected():\\n        return\\n    text = queue.pop(0)\\n    try:\\n        if VOICEVOX_URL:\\n            audio = await synth_voicevox(text)\\n        else:\\n            audio = await asyncio.to_thread(synth_gtts, text)\\n        source = discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True)\\n        voice.play(source, after=lambda _e: asyncio.run_coroutine_threadsafe(\\n            play_next(guild), client.loop))\\n    except Exception as exc:\\n        print(\\"読み上げエラー:\\", exc)\\n        await play_next(guild)\\n\\n\\n@client.event\\nasync def on_ready():\\n    print(\\"読み上げBot起動:\\", client.user)\\n    print(\\"TTS:\\", \\"VOICEVOX \\" + VOICEVOX_URL if VOICEVOX_URL else \\"gTTS（無料）\\")\\n\\n\\n@client.event\\nasync def on_message(message):\\n    if message.author.bot or not message.guild:\\n        return\\n    content = message.content.strip()\\n    if content == \\"!join\\":\\n        if not message.author.voice or not message.author.voice.channel:\\n            await message.channel.send(\\"先にボイスチャンネルに入ってください\\")\\n            return\\n        channel = message.author.voice.channel\\n        if message.guild.voice_client:\\n            await message.guild.voice_client.move_to(channel)\\n        else:\\n            await channel.connect()\\n        read_channels[message.guild.id] = message.channel.id\\n        queues.setdefault(message.guild.id, [])\\n        await message.channel.send(\\"読み上げを開始します（!leave で退出）\\")\\n        return\\n    if content == \\"!leave\\":\\n        if message.guild.voice_client:\\n            await message.guild.voice_client.disconnect()\\n        read_channels.pop(message.guild.id, None)\\n        await message.channel.send(\\"退出しました\\")\\n        return\\n    if read_channels.get(message.guild.id) != message.channel.id:\\n        return\\n    if not content or content.startswith(\\"!\\"):\\n        return\\n    queue = queues.setdefault(message.guild.id, [])\\n    queue.append(content[:200])\\n    voice = message.guild.voice_client\\n    if voice and not voice.is_playing():\\n        await play_next(message.guild)\\n\\n\\nif not TOKEN:\\n    raise SystemExit(\\"DISCORD_TOKEN が未設定です。/runner の環境変数入力欄で設定してください\\")\\nclient.run(TOKEN)\\n";
+  var SAMPLE_TTS_REQ = "discord.py[voice]>=2.7.0\\ngTTS>=2.5.0\\naiohttp>=3.9.0\\n";
 
   function show(el, text, ok) {
     el.textContent = text || '';
@@ -361,13 +375,24 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     }
   }
   function uploadOptions() {
+    var envVars = {};
+    var token = document.getElementById('envToken').value.trim();
+    var voicevox = document.getElementById('envVoicevox').value.trim();
+    if (token) envVars.DISCORD_TOKEN = token;
+    if (voicevox) envVars.VOICEVOX_URL = voicevox;
     return {
       kind: document.getElementById('kindSelect').value,
       nodeVersion: document.getElementById('nodeSelect').value,
       pythonVersion: document.getElementById('pythonSelect').value,
       autoRestart: document.getElementById('autoRestart').checked,
       autoInstall: document.getElementById('autoInstall').checked,
+      envVars: envVars,
     };
+  }
+  function isMacMeta(name) {
+    var parts = String(name || '').split('/');
+    var base = parts[parts.length - 1] || '';
+    return parts.indexOf('__MACOSX') >= 0 || base === '.DS_Store' || base.indexOf('._') === 0;
   }
 
   // ---- スクリプト一覧・ログ ----
@@ -418,7 +443,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     }
     function depsHtml(s) {
       var d = s.deps;
-      if (!d || (!d.present && !d.error)) return '';
+      if (!d) return '';
       var html = '<div class="type" style="margin-top:6px">';
       if (d.installing) {
         html += '<span class="badge" style="background:#b58900">📦 インストール中…</span> ';
@@ -449,6 +474,16 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           html += '<div class="type">⚠️ ' + esc(w) + '</div>';
         });
       });
+      if (d.mediaTools) {
+        html += '<div class="type">前提ツール: ffmpeg '
+          + (d.mediaTools.ffmpeg.available ? '✅利用可' : '⚠️見つかりません')
+          + ' ／ ffprobe ' + (d.mediaTools.ffprobe.available ? '✅利用可' : '⚠️見つかりません')
+          + '（読み上げBot等のボイス再生に必要）</div>';
+        if (d.mediaTools.message) html += '<div class="type err">⚠️ ' + esc(d.mediaTools.message) + '</div>';
+      }
+      if (s.envVarNames && s.envVarNames.length) {
+        html += '<div class="type">環境変数: ' + esc(s.envVarNames.join(', ')) + '（値は表示しません）</div>';
+      }
       if (d.error) html += '<div class="type err">⚠️ ' + esc(d.error) + '</div>';
       if (d.lastInstall && d.lastInstall.message && !d.installing) {
         html += '<div class="type">前回インストール: ' + esc(d.lastInstall.message) + '</div>';
@@ -703,11 +738,24 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   // ---- ドラッグ&ドロップ + プレビュー ----
   var dropzone = document.getElementById('dropzone');
   var fileInputEl = document.getElementById('file');
-  function showPreview(file) {
+  function showPreview(fileOrFiles) {
     var box = document.getElementById('preview');
     var body = document.getElementById('previewBody');
-    document.getElementById('fileName').textContent = file ? ('選択中: ' + file.name + '（' + Math.max(1, Math.round(file.size / 1024)) + 'KB）') : '';
+    var files = !fileOrFiles ? [] : (fileOrFiles.length !== undefined && !fileOrFiles.name
+      ? Array.prototype.slice.call(fileOrFiles) : [fileOrFiles]);
+    files = files.filter(function (f) { return !isMacMeta(f.webkitRelativePath || f.name); });
+    var file = files[0] || null;
+    document.getElementById('fileName').textContent = !files.length ? ''
+      : files.length === 1
+        ? ('選択中: ' + file.name + '（' + Math.max(1, Math.round(file.size / 1024)) + 'KB）')
+        : ('選択中: ' + files.length + 'ファイル（1つのプロジェクトとしてアップロード）: '
+          + files.map(function (f) { return f.webkitRelativePath || f.name; }).join(', '));
     if (!file) { box.hidden = true; body.innerHTML = ''; return; }
+    if (files.length > 1) {
+      box.hidden = false;
+      body.innerHTML = '<p class="muted">📁 ' + files.length + 'ファイルを1つのプロジェクトとしてアップロードします。入口（main.py / index.js / index.html等）は自動検出され、requirements.txt / package.json があれば依存もインストールできます。</p>';
+      return;
+    }
     if (/\.zip$/i.test(file.name)) {
       box.hidden = false;
       body.innerHTML = '<p class="muted">📦 Zipプロジェクトです。アップロードすると展開して入口を自動検出します。</p>';
@@ -733,7 +781,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   if (dropzone && fileInputEl) {
     dropzone.onclick = function (ev) { if (ev.target !== fileInputEl) fileInputEl.click(); };
     dropzone.onkeydown = function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fileInputEl.click(); } };
-    fileInputEl.onchange = function () { showPreview(fileInputEl.files && fileInputEl.files[0]); };
+    fileInputEl.onchange = function () { showPreview(fileInputEl.files); };
     ['dragenter', 'dragover'].forEach(function (name) {
       dropzone.addEventListener(name, function (ev) { ev.preventDefault(); dropzone.classList.add('drag'); });
     });
@@ -744,7 +792,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       var files = ev.dataTransfer && ev.dataTransfer.files;
       if (files && files.length) {
         try { fileInputEl.files = files; } catch (e) { /* 一部ブラウザ対策 */ }
-        showPreview(files[0]);
+        showPreview(files);
         show(msg2, 'ファイルを受け取りました。「アップロード」ボタンで送信できます。', true);
       }
     });
@@ -911,6 +959,44 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   document.getElementById('editorSave').onclick = function () { saveEditor(false); };
   document.getElementById('editorSaveRestart').onclick = function () { saveEditor(true); };
 
+
+  // ---- サンプル読み上げBot ----
+  document.getElementById('sampleTts').onclick = function () {
+    var token = document.getElementById('sampleToken').value.trim();
+    var voicevox = document.getElementById('sampleVoicevox').value.trim();
+    if (!token) { show(msg2, 'Botトークンを入力してください（環境変数として渡します）', false); return; }
+    var btn = this;
+    btn.disabled = true;
+    var envVars = { DISCORD_TOKEN: token };
+    if (voicevox) envVars.VOICEVOX_URL = voicevox;
+    api('/api/admin/scripts/upload-multi', {
+      method: 'POST',
+      body: JSON.stringify({
+        files: [
+          { name: 'main.py', content: SAMPLE_TTS_MAIN },
+          { name: 'requirements.txt', content: SAMPLE_TTS_REQ },
+        ],
+        options: {
+          kind: 'bot',
+          nodeVersion: 'auto',
+          pythonVersion: document.getElementById('pythonSelect').value,
+          autoRestart: true,
+          autoInstall: true,
+          projectName: '読み上げBot（サンプル）',
+          envVars: envVars,
+        },
+      }),
+    }).then(function (r) {
+      btn.disabled = false;
+      if (!r.data.ok) { show(msg2, r.data.error || '作成できませんでした', false); return; }
+      scriptsData = r.data;
+      if (r.data.script) selectedId = r.data.script.id;
+      renderScripts();
+      document.getElementById('sampleToken').value = '';
+      show(msg2, '✅ 読み上げBotを作成しました。「📦 インストールして起動」または「起動」を押してください（依存は自動インストール）。Discordで !join / !leave が使えます。', true);
+    }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
+  };
+
   // ---- アップロード ----
   document.getElementById('upload').onclick = function () {
     var fileInput = document.getElementById('file');
@@ -928,9 +1014,44 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         if (r.data.script) selectedId = r.data.script.id;
         renderScripts();
         fileInput.value = ''; showPreview(null);
+        document.getElementById('envToken').value = '';
         document.getElementById('pasteCode').value = '';
         show(msg2, '✅ アップロードしました。「起動」ボタンで実行できます。Webアプリ/HTMLは起動後に「Webで開く」から開けます（公開は既定OFF）。', true);
       }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
+    }
+    var allFiles = Array.prototype.slice.call(fileInput.files || [])
+      .filter(function (f) { return !isMacMeta(f.webkitRelativePath || f.name); });
+    if (allFiles.length > 1) {
+      if (allFiles.some(function (f) { return /\.zip$/i.test(f.name); })) {
+        show(msg2, 'Zipは複数ファイルに混ぜられません。Zip単体でアップロードしてください', false);
+        return;
+      }
+      btn.disabled = true;
+      Promise.all(allFiles.map(function (f) {
+        return f.arrayBuffer().then(function (buf) {
+          var bytes = new Uint8Array(buf);
+          var binary = '';
+          for (var i = 0; i < bytes.length; i += 32768) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+          }
+          return { name: f.webkitRelativePath || f.name, contentBase64: btoa(binary) };
+        });
+      })).then(function (payloadFiles) {
+        return api('/api/admin/scripts/upload-multi', {
+          method: 'POST',
+          body: JSON.stringify({ files: payloadFiles, options: uploadOptions() }),
+        });
+      }).then(function (r) {
+        btn.disabled = false;
+        if (!r.data.ok) { show(msg2, r.data.error || 'アップロードできませんでした', false); return; }
+        scriptsData = r.data;
+        if (r.data.script) selectedId = r.data.script.id;
+        renderScripts();
+        fileInput.value = ''; showPreview(null);
+        document.getElementById('envToken').value = '';
+        show(msg2, '✅ ' + allFiles.length + 'ファイルを1つのプロジェクトとしてアップロードしました。「起動」ボタンで実行できます。', true);
+      }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
+      return;
     }
     if (file) {
       readFilePayload(file, function (name, content, contentBase64) {
