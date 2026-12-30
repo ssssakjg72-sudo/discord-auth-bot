@@ -409,22 +409,39 @@ function adminPageHtml() {
 <title>管理ページ（オーナー専用）</title>
 <style>
   * { box-sizing: border-box; }
-  body { font-family: system-ui, sans-serif; background:#1e1f22; color:#f2f3f5; margin:0; padding:16px; }
-  .wrap { max-width:640px; margin:0 auto; }
-  .card { background:#2b2d31; border-radius:16px; padding:20px; margin-bottom:16px; }
+  [hidden] { display:none !important; }
+  html, body { max-width:100%; overflow-x:hidden; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:#1e1f22; color:#f2f3f5; margin:0; padding:24px 16px; }
+  .wrap { width:100%; max-width:640px; margin:0 auto; min-width:0; }
+  .card { background:#2b2d31; border-radius:16px; padding:20px; margin-bottom:16px; min-width:0; overflow-wrap:anywhere; }
+  .alert { background:#3a2d1e; border:1px solid #f0b232; border-radius:12px; padding:16px; margin:16px 0; line-height:1.7; }
+  .alert a { color:#f0b232; font-weight:700; word-break:break-all; }
+  @media (min-width: 900px) {
+    body { padding:40px 24px; }
+    .wrap { max-width:960px; }
+    #main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
+    #main[hidden] { display:none !important; }
+    #main .card { margin-bottom:0; }
+  }
+  @media (max-width: 520px) {
+    body { padding:12px; }
+    .card { padding:16px; border-radius:12px; }
+    button, a.btn { max-width:100%; }
+  }
   h1 { font-size:20px; margin:0 0 8px; }
   h2 { font-size:16px; margin:0 0 12px; }
   .muted { color:#b5bac1; font-size:13px; line-height:1.7; }
   label { display:block; font-size:13px; color:#b5bac1; margin:14px 0 6px; }
-  select, input[type="text"] { width:100%; padding:12px; border-radius:10px; border:1px solid #3f4147;
-    background:#1e1f22; color:#f2f3f5; font-size:16px; }
+  select, input[type="text"] { display:block; width:100%; max-width:100%; min-width:0; padding:12px; border-radius:10px; border:1px solid #3f4147;
+    background:#1e1f22; color:#f2f3f5; font-size:16px; text-overflow:ellipsis; }
   button, a.btn { display:inline-block; background:#5865f2; color:#fff; border:0; border-radius:10px;
     padding:13px 20px; font-size:16px; font-weight:700; cursor:pointer; text-decoration:none; }
   button:disabled { opacity:.5; }
   button.sub { background:#3f4147; font-size:14px; padding:10px 14px; }
   button.danger { background:#da373c; font-size:13px; padding:8px 12px; }
   .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
-  .grow { flex:1; }
+  .grow { flex:1 1 auto; min-width:0; }
+  button, a.btn { white-space:nowrap; }
   .entry { display:flex; gap:10px; align-items:center; background:#1e1f22; border-radius:10px;
     padding:10px 12px; margin-bottom:8px; }
   .entry .meta { flex:1; min-width:0; word-break:break-all; font-size:14px; }
@@ -453,6 +470,11 @@ function adminPageHtml() {
       </div>
       <label for="guild">サーバー</label>
       <select id="guild"></select>
+      <div class="alert" id="noGuild" hidden>
+        Botがサーバーに入っていません。招待リンクから入れてください。<br>
+        <a id="inviteLink" href="#" target="_blank" rel="noopener">Botをサーバーに招待する</a><br>
+        <span class="muted">招待できたら、このページを再読み込みしてください。</span>
+      </div>
       <label for="type">種類</label>
       <select id="type"></select>
       <p class="muted" id="effect"></p>
@@ -589,6 +611,17 @@ function adminPageHtml() {
         }).join('')
       : '<option value="">（Botが参加しているサーバーがありません）</option>';
     guildSel.value = state.guildId || prevGuild || (state.guilds[0] && state.guilds[0].id) || '';
+    var noGuild = document.getElementById('noGuild');
+    var hasGuild = state.guilds.length > 0;
+    noGuild.hidden = hasGuild;
+    if (!hasGuild && CLIENT_ID) {
+      document.getElementById('inviteLink').href =
+        'https://discord.com/oauth2/authorize?client_id=' + encodeURIComponent(CLIENT_ID)
+        + '&permissions=1099780156450&integration_type=0&scope=bot+applications.commands';
+    }
+    document.getElementById('add').disabled = !hasGuild;
+    guildSel.disabled = !hasGuild;
+    typeSel.disabled = !hasGuild;
 
     if (!typeSel.options.length) {
       typeSel.innerHTML = state.types.map(function (t) {

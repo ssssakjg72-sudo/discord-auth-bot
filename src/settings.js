@@ -73,6 +73,11 @@ function envDefaults() {
     spamTimeoutMinutes: envNumber('SPAM_TIMEOUT_MINUTES', 5),
     // /計 で追加されたデータ（ルール・対象のリスト）。保存分があればそちらを使う。
     keiEntries: [],
+    // 便利機能: ウェルカムメッセージとレベル
+    welcomeEnabled: envBool('WELCOME_ENABLED', true),
+    welcomeChannelId: process.env.WELCOME_CHANNEL_ID || null,
+    welcomeMessage: process.env.WELCOME_MESSAGE || null,
+    levels: {},
   };
 }
 
@@ -80,6 +85,7 @@ function getSettings(guildId) {
   // ownerId は環境変数（または既定値）だけで決め、サーバーごとの保存設定では上書きできないようにする。
   const settings = { ...envDefaults(), ...(store[guildId] || {}), ownerId: OWNER_ID };
   if (!Array.isArray(settings.keiEntries)) settings.keiEntries = [];
+  if (!settings.levels || typeof settings.levels !== 'object' || Array.isArray(settings.levels)) settings.levels = {};
   return settings;
 }
 
