@@ -70,8 +70,14 @@ function authPageHtml() {
   var params = new URLSearchParams(location.hash.slice(1));
   var token = params.get('access_token');
   if (!token) return;
-  // 管理ページ（/admin）からのログインは、登録済みの /auth を経由して戻す
+  // 管理ページ（/admin）とコードランナー（/runner）からのログインは、
+  // 登録済みの /auth を経由してそれぞれのページへ戻す
   var oauthState = params.get('state') || '';
+  if (oauthState.indexOf('runner.') === 0) {
+    location.replace('/runner#access_token=' + encodeURIComponent(token)
+      + '&state=' + encodeURIComponent(oauthState));
+    return;
+  }
   if (oauthState.indexOf('admin.') === 0) {
     location.replace('/admin#access_token=' + encodeURIComponent(token)
       + '&state=' + encodeURIComponent(oauthState));
@@ -186,8 +192,10 @@ function startHttpServer({ onError, client, sendLog } = {}) {
   const port = Number(process.env.PORT || 3000);
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
-    // 管理ページ（オーナー専用）。CORSは付けない（同一オリジンのみ）。
-    if (url.pathname === '/admin' || url.pathname.startsWith('/api/admin/')) {
+    // 管理ページとコードランナー専用ページ（/runner・オーナー専用）。
+    // CORSは付けない（同一オリジンのみ）。
+    if (url.pathname === '/admin' || url.pathname === '/runner'
+      || url.pathname.startsWith('/api/admin/')) {
       const handled = await handleAdminRoute(req, res, url, { client, sendLog, onError });
       if (handled) return undefined;
       return sendJson(res, 404, { ok: false, error: 'not found' });

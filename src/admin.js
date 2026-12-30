@@ -20,6 +20,13 @@
  *                              ログイン者本人が管理者のサーバーのみ）
  * - POST /api/admin/reply    : 指定メッセージへBotがリプライ返信（要セッション、
  *                              送信者表示・内容チェック・レート制限は通常送信と同じ）
+ * - GET  /api/admin/status   : Bot稼働状況（稼働中/経過時間/Ping/統計。要セッション。
+ *                              直近エラーの詳細はオーナーのみ）
+ * - GET  /runner             : コードファイル起動の専用ページ（オーナー専用。
+ *                              Discord公式OAuthでオーナーID一致時のみ利用可）
+ * - GET  /api/admin/scripts  : アップロード済みJSファイル一覧・ログ（オーナー専用）
+ * - POST /api/admin/scripts/upload|run|stop|delete : JSファイルの追加・起動・停止・削除
+ *                              （オーナー専用。src/scripts.js の安全対策付き）
  *
  * Botの参加サーバー一覧（全サーバー）はオーナー専用。サーバー管理者には
  * 画面にもAPI応答（stateの ownerGuilds）にも出さない。
@@ -37,6 +44,9 @@ const crypto = require('crypto');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { getSettings, isOwnerId } = require('./settings');
 const { getMaintenance, setMaintenance, isStopped, maintenanceMessage } = require('./maintenance');
+const { getStats } = require('./stats');
+const scriptsRunner = require('./scripts');
+const { runnerPageHtml } = require('./runner');
 const {
   KEI_TYPES,
   parseKeiEntry,
@@ -145,12 +155,12 @@ function sendAdminJson(res, status, obj, extraHeaders = {}) {
   res.end(JSON.stringify(obj));
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 20000) {
   return new Promise((resolve, reject) => {
     let body = '';
     req.on('data', (chunk) => {
       body += chunk;
-      if (body.length > 20000) {
+      if (body.length > maxBytes) {
         reject(new Error('body too large'));
         req.destroy();
       }
@@ -905,6 +915,103 @@ async function handleMaintenance(req, res, deps) {
   });
 }
 
+/**
+ * Bot稼働状況。オーナーは全体（参加サーバー数・合計メンバー数・直近エラー詳細）、
+ * サーバー管理者は自分の管理サーバー分と基本情報だけ見られる。
+ */
+function statusPayload(client, session, adminGuildIdList = []) {
+  const owner = session ? isOwnerId(session.uid) : false;
+  const allGuilds = guildList(client);
+  const visibleGuilds = owner
+    ? allGuilds
+    : allGuilds.filter((g) => adminGuildIdList.includes(g.id));
+  const ping = client && client.ws && typeof client.ws.ping === 'number'
+    ? Math.round(client.ws.ping) : null;
+  const stats = getStats();
+  const online = Boolean(client && client.user && (client.readyAt || stats.botReadyAt));
+  return {
+    ok: true,
+    isOwner: owner,
+    online,
+    botTag: client && client.user ? (client.user.tag || client.user.username || null) : null,
+    pingMs: ping !== null && ping >= 0 ? ping : null,
+    guildCount: visibleGuilds.length,
+    memberCount: visibleGuilds.reduce((sum, g) => sum + (g.memberCount || 0), 0),
+    maintenance: getMaintenance(),
+    stats: {
+      processStartedAt: stats.processStartedAt,
+      uptimeMs: stats.uptimeMs,
+      botReadyAt: stats.botReadyAt,
+      botUptimeMs: stats.botUptimeMs,
+      authSuccess: stats.authSuccess,
+      authFailure: stats.authFailure,
+      lastAuthSuccessAt: stats.lastAuthSuccessAt,
+      errorTotal: stats.errorTotal,
+      errorsLastHour: stats.errorsLastHour,
+      errorsLastDay: stats.errorsLastDay,
+      lastErrorAt: stats.lastErrorAt,
+      // 直近エラーの詳細（発生箇所・エラーID）はオーナーのみ
+      ...(owner ? { recentErrors: stats.recentErrors } : {}),
+    },
+    serverTime: new Date().toISOString(),
+  };
+}
+
+async function handleStatus(req, res, deps) {
+  const session = requireSession(req, res);
+  if (!session) return undefined;
+  const adminIds = isOwnerId(session.uid)
+    ? [] : await adminGuildIds(deps.client, session.uid);
+  return sendAdminJson(res, 200, statusPayload(deps.client, session, adminIds));
+}
+
+/** オーナー専用APIの共通チェック。通ればsession、駄目ならnull（応答済み） */
+function requireOwner(req, res) {
+  const session = requireSession(req, res);
+  if (!session) return null;
+  if (!isOwnerId(session.uid)) {
+    sendAdminJson(res, 403, {
+      ok: false,
+      error: 'この機能はBotオーナー専用です（オーナーアカウントでログインしてください）',
+    });
+    return null;
+  }
+  return session;
+}
+
+function handleScriptsList(req, res) {
+  if (!requireOwner(req, res)) return undefined;
+  return sendAdminJson(res, 200, { ok: true, ...scriptsRunner.listScripts() });
+}
+
+async function handleScriptAction(req, res, action) {
+  if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
+  const session = requireOwner(req, res);
+  if (!session) return undefined;
+  let parsed;
+  try {
+    // アップロードは本文が大きいので上限を広げる（ファイル自体の上限はscripts側）
+    parsed = await readJsonBody(
+      req,
+      action === 'upload' ? scriptsRunner.MAX_SCRIPT_BYTES * 2 + 10000 : 20000,
+    );
+  } catch {
+    return sendAdminJson(res, 413, { ok: false, error: 'ファイルが大きすぎます' });
+  }
+  if (!parsed) return sendAdminJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
+
+  let result;
+  if (action === 'upload') result = scriptsRunner.uploadScript(parsed.name, parsed.content);
+  else if (action === 'run') result = scriptsRunner.runScript(parsed.id);
+  else if (action === 'stop') result = scriptsRunner.stopScript(parsed.id);
+  else if (action === 'delete') result = scriptsRunner.deleteScript(parsed.id);
+  else return sendAdminJson(res, 404, { ok: false, error: 'not found' });
+
+  if (!result.ok) return sendAdminJson(res, 400, result);
+  console.log(`管理ページ（/runner）: スクリプト${action} 実行=${session.uid}`);
+  return sendAdminJson(res, 200, { ...result, ...scriptsRunner.listScripts() });
+}
+
 // ---------- 管理ページHTML ----------
 
 function adminPageHtml() {
@@ -930,7 +1037,7 @@ function adminPageHtml() {
     #main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
     #main[hidden] { display:none !important; }
     #main .card { margin-bottom:0; }
-    #messageCard, #maintenanceCard, #logCard, #ownerGuildsCard { grid-column:1 / -1; }
+    #messageCard, #maintenanceCard, #logCard, #ownerGuildsCard, #statusCard { grid-column:1 / -1; }
   }
   @media (max-width: 520px) {
     body { padding:12px; }
@@ -987,6 +1094,15 @@ function adminPageHtml() {
     border-radius:10px; padding:10px 12px; margin-bottom:8px; min-width:0; }
   .guildrow img.avatar { width:36px; height:36px; flex:0 0 auto; }
   .guildrow .meta { flex:1; min-width:0; word-break:break-all; font-size:14px; }
+  .statgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin:12px 0; }
+  .stat { background:#1e1f22; border-radius:10px; padding:12px; min-width:0; }
+  .stat .label { color:#b5bac1; font-size:12px; }
+  .stat .value { font-size:20px; font-weight:700; margin-top:2px; overflow-wrap:anywhere; }
+  .stat .sub { color:#b5bac1; font-size:12px; margin-top:2px; }
+  .dot { display:inline-block; width:12px; height:12px; border-radius:50%; background:#f04747; vertical-align:middle; }
+  .dot.on { background:#57f287; }
+  pre.logs { background:#111214; border-radius:10px; padding:12px; max-height:360px; overflow:auto;
+    white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.6; }
 </style>
 </head>
 <body>
@@ -1000,6 +1116,14 @@ function adminPageHtml() {
   </div>
 
   <div id="main" hidden>
+    <div class="card" id="statusCard">
+      <div class="row"><h2 class="grow" style="margin:0">📊 Bot稼働状況</h2>
+      <button class="sub" id="statusReload">更新</button></div>
+      <p id="statusLine" class="muted">読み込み中…</p>
+      <div class="statgrid" id="statusGrid"></div>
+      <div id="statusErrors"></div>
+      <p class="muted">30秒ごとに自動更新します。<span id="runnerLink" hidden>コードファイルの起動は専用ページ <a href="/runner" style="color:#00a8fc">/runner</a>（オーナー専用）からできます。</span></p>
+    </div>
     <div class="card">
       <div class="row">
         <div class="grow"><h1 style="margin:0">🧮 追加して稼働</h1>
@@ -1145,6 +1269,7 @@ function adminPageHtml() {
     document.getElementById('loginCard').hidden = true;
     document.getElementById('main').hidden = false;
     if (username) document.getElementById('who').textContent = username + ' さん';
+    startStatusPolling();
     if (state) render();
     loadState(state && state.guildId ? state.guildId : '');
   }
@@ -1178,6 +1303,79 @@ function adminPageHtml() {
   document.getElementById('logout').onclick = function () {
     api('/api/admin/logout', { method: 'POST', body: '{}' }).then(function () { location.reload(); });
   };
+
+  // ---- Bot稼働状況（30秒ごとに自動更新） ----
+  var statusTimer = null;
+  function fmtDuration(ms) {
+    if (ms == null || !isFinite(ms)) return '不明';
+    var sec = Math.floor(ms / 1000);
+    var d = Math.floor(sec / 86400);
+    var h = Math.floor((sec % 86400) / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    if (d > 0) return d + '日' + h + '時間' + m + '分';
+    if (h > 0) return h + '時間' + m + '分' + s + '秒';
+    if (m > 0) return m + '分' + s + '秒';
+    return s + '秒';
+  }
+  function statHtml(label, value, sub) {
+    return '<div class="stat"><div class="label">' + esc(label) + '</div>'
+      + '<div class="value">' + esc(value) + '</div>'
+      + (sub ? '<div class="sub">' + esc(sub) + '</div>' : '') + '</div>';
+  }
+  function renderStatus(data) {
+    var line = document.getElementById('statusLine');
+    var grid = document.getElementById('statusGrid');
+    var errors = document.getElementById('statusErrors');
+    if (!data || !data.ok) {
+      line.textContent = (data && data.error) || '稼働状況を読み込めませんでした';
+      return;
+    }
+    var st = data.stats || {};
+    var maint = data.maintenance || {};
+    line.innerHTML = '<span class="dot' + (data.online ? ' on' : '') + '"></span> '
+      + esc(data.online ? '稼働中' : '停止中（Discord未接続）')
+      + (data.botTag ? '（' + esc(data.botTag) + '）' : '')
+      + ' ／ 最終更新 ' + esc(new Date(data.serverTime).toLocaleTimeString('ja-JP'));
+    grid.innerHTML =
+      statHtml('起動からの経過時間', fmtDuration(st.botUptimeMs != null ? st.botUptimeMs : st.uptimeMs),
+        st.processStartedAt ? 'プロセス起動: ' + new Date(st.processStartedAt).toLocaleString('ja-JP') : '')
+      + statHtml('参加サーバー数', data.guildCount + '件', data.isOwner ? '' : '（あなたの管理サーバー分）')
+      + statHtml('合計メンバー数', data.memberCount + '人', '')
+      + statHtml('Ping', data.pingMs == null ? '不明' : data.pingMs + 'ms', '')
+      + statHtml('メンテナンス', maint.enabled ? '🛠️ 実施中' : '✅ 通常運転',
+        maint.enabled ? '停止中: ' + ((maint.stoppedNames || []).join('、') || 'なし') : '')
+      + statHtml('直近エラー', (st.errorsLastHour || 0) + '件 / 1時間',
+        '24時間: ' + (st.errorsLastDay || 0) + '件 ／ 累計: ' + (st.errorTotal || 0) + '件')
+      + statHtml('認証成功数', (st.authSuccess || 0) + '件',
+        '失敗: ' + (st.authFailure || 0) + '件'
+        + (st.lastAuthSuccessAt ? ' ／ 最終成功: ' + new Date(st.lastAuthSuccessAt).toLocaleString('ja-JP') : ''));
+    if (Array.isArray(st.recentErrors) && st.recentErrors.length) {
+      errors.innerHTML = '<p class="muted" style="margin:8px 0 4px">直近のエラー（オーナーのみ表示）</p>'
+        + st.recentErrors.map(function (e) {
+            return '<div class="entry"><div class="meta"><div class="type">'
+              + esc(new Date(e.at).toLocaleString('ja-JP'))
+              + (e.errorId ? ' ／ エラーID: ' + esc(e.errorId) : '')
+              + '</div>' + esc(e.context) + '</div></div>';
+          }).join('');
+    } else {
+      errors.innerHTML = '';
+    }
+    document.getElementById('runnerLink').hidden = !data.isOwner;
+  }
+  function loadStatus() {
+    api('/api/admin/status').then(function (r) {
+      if (r.status === 401 && statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+      renderStatus(r.data);
+    }).catch(function () {
+      document.getElementById('statusLine').textContent = '通信エラー（Botが停止している可能性があります）';
+    });
+  }
+  function startStatusPolling() {
+    loadStatus();
+    if (!statusTimer) statusTimer = setInterval(loadStatus, 30000);
+  }
+  document.getElementById('statusReload').onclick = loadStatus;
 
   // ---- 状態表示 ----
   var guildSel = document.getElementById('guild');
@@ -1469,7 +1667,7 @@ function adminPageHtml() {
         var main = e.type === 'delete'
           ? esc(e.content || (e.partial ? '（内容を取得できませんでした）' : '（本文なし）'))
           : '編集前: ' + esc(e.before || '（本文なし）')
-            + '\n編集後: ' + esc(e.after || '（本文なし）');
+            + '\\n編集後: ' + esc(e.after || '（本文なし）');
         return '<div class="logmsg">'
           + (e.authorAvatar ? '<img class="avatar" src="' + esc(e.authorAvatar) + '" alt="">' : '')
           + '<div class="body"><div class="head">' + badge + ' <strong>'
@@ -1758,6 +1956,18 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       res.end(adminPageHtml());
       return true;
     }
+    if (url.pathname === '/runner' && req.method === 'GET') {
+      // コードファイル起動の専用ページ。ページ自体はログイン画面で、
+      // 利用可否はログイン後のAPI側でオーナー判定を必須にする。
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.end(runnerPageHtml());
+      return true;
+    }
     if (url.pathname === '/api/admin/login' && req.method === 'POST') {
       await handleLogin(req, res, deps);
       return true;
@@ -1798,6 +2008,19 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       await handleMaintenance(req, res, deps);
       return true;
     }
+    if (url.pathname === '/api/admin/status' && req.method === 'GET') {
+      await handleStatus(req, res, deps);
+      return true;
+    }
+    if (url.pathname === '/api/admin/scripts' && req.method === 'GET') {
+      handleScriptsList(req, res);
+      return true;
+    }
+    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|run|stop|delete)$/);
+    if (scriptAction && req.method === 'POST') {
+      await handleScriptAction(req, res, scriptAction[1]);
+      return true;
+    }
     return false;
   } catch (err) {
     let errorId = null;
@@ -1821,4 +2044,7 @@ async function handleAdminRoute(req, res, url, deps = {}) {
   }
 }
 
-module.exports = { handleAdminRoute, adminPageHtml, issueSession, verifySession, checkMessageContent };
+module.exports = {
+  handleAdminRoute, adminPageHtml, runnerPageHtml, issueSession, verifySession,
+  checkMessageContent, statusPayload,
+};
