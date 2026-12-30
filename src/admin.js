@@ -1107,6 +1107,11 @@ async function handleScriptAction(req, res, action) {
   else if (action === 'restart') result = await scriptsRunner.restartScript(parsed.id);
   else if (action === 'install') result = await scriptsRunner.installScript(parsed.id, { autoStart: Boolean(parsed.autoStart), force: Boolean(parsed.force) });
   else if (action === 'install-cancel') result = scriptsRunner.cancelInstall(parsed.id);
+  else if (action === 'create-sample') {
+    result = await scriptsRunner.createSampleSite(parsed.sampleId, {
+      autoStart: parsed.autoStart !== false,
+    });
+  }
   else if (action === 'create-tts-bot') {
     // トークンはここで受け取って環境変数として渡すだけ。ログには出さない
     result = await scriptsRunner.createTtsBot({
@@ -2220,7 +2225,7 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       handleScriptsList(req, res);
       return true;
     }
-    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|upload-multi|run|stop|delete|publish|configure|ping|replace|code|update-code|restart|install|install-cancel|create-tts-bot)$/);
+    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|upload-multi|run|stop|delete|publish|configure|ping|replace|code|update-code|restart|install|install-cancel|create-tts-bot|create-sample)$/);
     if (scriptAction && req.method === 'POST') {
       await handleScriptAction(req, res, scriptAction[1]);
       return true;
@@ -2278,7 +2283,33 @@ async function handleAdminRoute(req, res, url, deps = {}) {
   }
 }
 
+/** WebSocket Upgradeを起動中Webアプリへ中継する（オーナー用/公開用） */
+function handleAdminUpgrade(req, socket, head) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { socket.destroy(); return true; }
+  const ownerApp = url.pathname.match(/^\/runner\/app\/([a-f0-9]{16})(\/.*)?$/);
+  if (ownerApp) {
+    const session = currentSession(req);
+    if (!session || !isOwnerId(session.uid)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return true;
+    }
+    return scriptsRunner.handleAppUpgrade(
+      req, socket, head, ownerApp[1], ownerApp[2] || '/', url.search, 'owner',
+    );
+  }
+  const publicApp = url.pathname.match(/^\/app\/([a-f0-9]{16})(\/.*)?$/);
+  if (publicApp) {
+    return scriptsRunner.handleAppUpgrade(
+      req, socket, head, publicApp[1], publicApp[2] || '/', url.search, 'public',
+    );
+  }
+  socket.destroy();
+  return true;
+}
+
 module.exports = {
-  handleAdminRoute, adminPageHtml, runnerPageHtml, issueSession, verifySession,
+  handleAdminRoute, handleAdminUpgrade, adminPageHtml, runnerPageHtml, issueSession, verifySession,
   checkMessageContent, statusPayload,
 };

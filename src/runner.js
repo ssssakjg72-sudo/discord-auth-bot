@@ -99,7 +99,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   <div class="themebar"><button class="sub" id="themeToggle" type="button">☀️ ライト</button></div>
   <div class="card hero" id="loginCard">
     <h1>▶️ コードランナー（オーナー専用）</h1>
-    <p class="muted">JavaScript / TypeScript / Python / HTML・CSS・JSON等の静的ファイル / Zipプロジェクトをアップロードして、このサーバー上で起動・停止できます。Webアプリや静的サイトはURLで開けて、選べば公開もできます。<br>
+    <p class="muted">JavaScript / TypeScript / Python / PHP / Ruby / Go / React・Vue等のビルドサイト / HTML・CSS・JSON等の静的ファイル / Zipプロジェクトをアップロードして、このサーバー上で起動・停止できます。Webアプリや静的サイトはURLで開けて、選べば公開もできます。<br>
     使えるのはBotオーナーだけです。Discord公式の認証画面でオーナー本人確認をしてから使えます（セッションは30分）。</p>
     <p><a class="btn" id="login" href="#">Discordでログイン（オーナーのみ）</a></p>
     <p id="msg"></p>
@@ -143,9 +143,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="ファイルをドラッグ＆ドロップ、またはクリックして選択">
         <div class="big">🪽</div>
         <p style="margin:8px 0 2px;font-weight:700">ここにファイルをドラッグ＆ドロップ</p>
-        <p class="muted" style="margin:0">またはクリックして選択（複数ファイルまとめて可。JS / TS / Python / HTML / CSS / JSON / Zip。MacのZip内 __MACOSX・.DS_Store・._ファイルは自動で無視します）</p>
+        <p class="muted" style="margin:0">またはクリックして選択（複数ファイルまとめて可。JS / TS / Python / PHP / Ruby / Go / HTML / CSS / JSON / Zip。React・Vue等はpackage.json入りZipでビルド対応。MacのZip内 __MACOSX・.DS_Store・._ファイルは自動で無視します）</p>
         <p class="muted" id="fileName" style="margin:8px 0 0"></p>
-        <input type="file" id="file" multiple accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.toml,.zip">
+        <input type="file" id="file" multiple accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.jsx,.vue,.svelte,.astro,.py,.php,.rb,.go,.html,.htm,.css,.scss,.json,.txt,.md,.xml,.svg,.csv,.toml,.yaml,.yml,.zip">
       </div>
       <div class="preview" id="preview" hidden>
         <label>プレビュー</label>
@@ -163,6 +163,10 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <input type="text" id="envVoicevox" placeholder="例: http://127.0.0.1:50021（VOICEVOXエンジンが別途動いている場合のみ）" autocomplete="off">
       <p><button id="upload">アップロード</button></p>
       <p id="msg2"></p>
+      <h2 style="margin-top:20px">✨ サンプルサイト集（ワンタップ作成）</h2>
+      <p class="muted">押すだけで作成して起動します。作成後はコード編集で書き換えて、そのまま公開もできます。</p>
+      <div id="sampleSites"><p class="muted">読み込み中…</p></div>
+      <p id="sampleSiteMsg"></p>
       <h2 style="margin-top:20px">🔊 読み上げBot（トークンを貼るだけ）</h2>
       <p class="muted"><strong>Botトークンを貼ってボタンを押すだけ</strong>で、トークン確認 → 作成 → 依存パッケージの自動インストール → 自動起動まで進み、招待リンクも出ます。トークンは環境変数として渡し、コードには書きません。</p>
       <div class="alert">先にDeveloper Portalで準備してください（1回だけ）:<br>
@@ -212,7 +216,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       </p>
       <p id="editorMsg"></p>
     </div>
-    <input type="file" id="replaceFile" hidden accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.zip">
+    <input type="file" id="replaceFile" hidden accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.jsx,.vue,.svelte,.astro,.py,.php,.rb,.go,.html,.htm,.css,.scss,.json,.txt,.md,.xml,.svg,.csv,.toml,.yaml,.yml,.zip">
   </div>
 </div>
 <script>
@@ -400,8 +404,15 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     if (note) {
       var nodeList = (rt.node.available || []).map(function (r) { return r.label; }).join(' / ') || 'なし';
       var pyList = (rt.python.available || []).map(function (r) { return r.label; }).join(' / ') || 'なし（Pythonは実行できません）';
+      var extra = scriptsData.extraRuntimes || {};
+      var extraList = ['php', 'ruby', 'go'].map(function (kind) {
+        var info = extra[kind];
+        if (!info) return '';
+        return info.label + (info.available ? ' ' + info.version + ' ✅' : ' ⚠️未インストール');
+      }).filter(Boolean).join(' ／ ');
       note.textContent = 'この環境で使えるNode.js: ' + nodeList + ' ／ Python: ' + pyList
-        + '。⚠️未インストールのバージョンは選んでも起動時にエラー表示になります。';
+        + (extraList ? ' ／ ' + extraList : '')
+        + '。⚠️未インストールのものは選んでも起動時にエラー表示になります。';
     }
   }
   function uploadOptions() {
@@ -435,6 +446,37 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           + '<span class="badge">' + esc(f.exts) + '</span>'
           + '<div class="type">' + esc(f.note) + '</div></div></div>';
       }).join('');
+    }
+    if (scriptsData.samples) {
+      document.getElementById('sampleSites').innerHTML = scriptsData.samples.map(function (sample) {
+        return '<div class="entry"><div class="meta"><strong>' + esc(sample.label) + '</strong>'
+          + '<div class="type">' + esc(sample.description) + '</div></div>'
+          + '<button class="start" data-sample="' + esc(sample.id) + '">作成して起動</button></div>';
+      }).join('');
+      document.querySelectorAll('[data-sample]').forEach(function (btn) {
+        btn.onclick = function () {
+          btn.disabled = true;
+          btn.textContent = '作成中…';
+          api('/api/admin/scripts/create-sample', {
+            method: 'POST',
+            body: JSON.stringify({ sampleId: btn.getAttribute('data-sample') }),
+          }).then(function (r) {
+            btn.disabled = false;
+            btn.textContent = '作成して起動';
+            if (!r.data.ok) { show(msg2, r.data.error || '作成できませんでした', false); return; }
+            scriptsData = r.data;
+            if (r.data.script) selectedId = r.data.script.id;
+            logMode = r.data.installing ? 'install' : 'run';
+            window.__runnerBusy = true;
+            renderScripts();
+            show(msg2, (r.data.warning ? '⚠️ ' : '✅ ') + (r.data.message || '作成しました'), !r.data.warning);
+          }).catch(function () {
+            btn.disabled = false;
+            btn.textContent = '作成して起動';
+            show(msg2, '通信エラー', false);
+          });
+        };
+      });
     }
     fillRuntimeSelects();
     document.getElementById('limits').textContent =
@@ -504,6 +546,12 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           html += '<div class="type">⚠️ ' + esc(w) + '</div>';
         });
       });
+      if (d.build) {
+        html += '<div class="type">🏗️ ' + esc(d.build.framework || 'ビルド対象サイト')
+          + ': npm run build（' + esc(d.build.command) + ' → ' + esc(d.build.output) + '/）'
+          + (d.build.built ? ' ／ ビルド済み' : ' ／ 要ビルド（インストール時に自動実行）') + '</div>';
+        if (d.build.error) html += '<div class="type err">⚠️ ' + esc(d.build.error) + '</div>';
+      }
       if (d.mediaTools) {
         html += '<div class="type">前提ツール: ffmpeg '
           + (d.mediaTools.ffmpeg.available ? '✅利用可' : '⚠️見つかりません')
@@ -575,7 +623,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           ? '<button class="sub" data-install="' + esc(s.id) + '">'
             + (s.deps.needsInstall ? '📦 インストール' : '📦 再インストール') + '</button>'
             + (s.deps.needsInstall
-              ? '<button class="start" data-install-start="' + esc(s.id) + '">📦 インストールして起動</button>' : '')
+              ? '<button class="start" data-install-start="' + esc(s.id) + '">' + (s.deps.needsBuild ? '🏗️ ビルドして起動' : '📦 インストールして起動') + '</button>' : '')
           : '')
         + (s.deps && s.deps.installing
           ? '<button class="danger" data-install-cancel="' + esc(s.id) + '">インストール中止</button>' : '')
@@ -588,7 +636,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         + (s.running ? ' disabled title="用途変更は停止中のみ"' : '') + '>'
         + '<option value="web"' + (isBot ? '' : ' selected') + '>🌐 Webサイト用</option>'
         + '<option value="bot"' + (isBot ? ' selected' : '') + '>🤖 Bot用（常駐）</option></select> '
-        + (s.runtimeKind
+        + (s.runtimeKind === 'node' || s.runtimeKind === 'python'
           ? '<select data-cfg-runtime="' + esc(s.id) + '" data-runtime-kind="' + esc(s.runtimeKind) + '" style="display:inline-block;width:auto;padding:6px 10px;font-size:13px">'
             + runtimeOptionsHtml(scriptsData.runtimes && scriptsData.runtimes[s.runtimeKind], '自動')
               .replace('value="' + esc(s.runtimeSelection || 'auto') + '"',
@@ -870,11 +918,11 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   // ---- ファイル読み取り共通（アップロード／置き換え） ----
   function readFilePayload(file, onOk) {
     var isZip = /\\.zip$/i.test(file.name);
-    if (!/\\.(js|mjs|cjs|ts|mts|cts|tsx|py|html?|css|json|txt|md|xml|svg|csv|zip)$/i.test(file.name)) {
-      show(msg2, '対応形式は JS/TS/Python/HTML/CSS/JSON等の静的ファイル/Zip です', false); return;
+    if (!/\\.(js|mjs|cjs|ts|mts|cts|tsx|jsx|vue|svelte|astro|py|php|rb|go|html?|css|scss|json|txt|md|xml|svg|csv|toml|yaml|yml|zip)$/i.test(file.name)) {
+      show(msg2, '対応形式は JS/TS/Python/PHP/Ruby/Go/HTML/CSS/JSON等の静的ファイル/Zip です（React/Vue等はZipで）', false); return;
     }
     var limit = isZip ? 2 * 1024 * 1024
-      : (/\\.(html?|css|json|txt|md|xml|svg|csv)$/i.test(file.name) ? 1024 * 1024 : 256 * 1024);
+      : (/\\.(html?|css|scss|json|txt|md|xml|svg|csv|toml|yaml|yml)$/i.test(file.name) ? 1024 * 1024 : 256 * 1024);
     if (file.size > limit) {
       show(msg2, 'ファイルが大きすぎます（上限' + Math.round(limit / 1024) + 'KB）', false); return;
     }

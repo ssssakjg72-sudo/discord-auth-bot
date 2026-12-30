@@ -12,7 +12,10 @@ const { spawn, spawnSync } = require('child_process');
 /**
  * オーナー専用: アップロードしたコードファイルの起動・停止。
  * 対応形式: JavaScript (.js/.mjs/.cjs) / TypeScript (.ts/.mts/.cts/.tsx)
- *   / Python (.py) / HTML・CSS・JSON等の静的ファイル / Zipプロジェクト
+ *   / Python (.py) / PHP (.php) / Ruby (.rb) / Go (.go)
+ *   / HTML・CSS・JSON等の静的ファイル / Zipプロジェクト
+ *   / React・Vue等のビルド済み静的サイト（dist/build/out）と
+ *     npm run build（既知のビルドコマンドのみ）でビルドするサイト
  * Zipは展開してエントリーポイント（package.jsonのmain・index.js・
  * main.py・index.html等）を自動検出し、複数ファイル構成でも動く。
  * 専用ページ /runner からだけ使う想定（API側でオーナー判定を必須にする）。
@@ -87,6 +90,7 @@ const { spawn, spawnSync } = require('child_process');
  * 再起動・再デプロイで消える場合がある）。
  */
 
+const { sampleSiteList, findSampleSite } = require('./sample-sites');
 const {
   TTS_BOT_MAIN,
   TTS_BOT_REQUIREMENTS,
@@ -159,15 +163,29 @@ const TYPES = {
   '.cts': { type: 'typescript', label: 'TypeScript (CommonJS)' },
   '.tsx': { type: 'typescript', label: 'TypeScript (TSX)' },
   '.py': { type: 'python', label: 'Python' },
+  '.php': { type: 'php', label: 'PHP' },
+  '.rb': { type: 'ruby', label: 'Ruby' },
+  '.go': { type: 'go', label: 'Go' },
+  // React/Vue/Svelte等のコンポーネント（Zip内でビルドして使う。単体では実行不可）
+  '.jsx': { type: 'component', label: 'React JSX' },
+  '.vue': { type: 'component', label: 'Vue SFC' },
+  '.svelte': { type: 'component', label: 'Svelte' },
+  '.astro': { type: 'component', label: 'Astro' },
   '.html': { type: 'html', label: 'HTML' },
   '.htm': { type: 'html', label: 'HTML' },
   '.css': { type: 'static', label: 'CSS' },
+  '.scss': { type: 'static', label: 'SCSS' },
   '.json': { type: 'static', label: 'JSON' },
   '.txt': { type: 'static', label: 'テキスト' },
   '.md': { type: 'static', label: 'Markdown' },
   '.xml': { type: 'static', label: 'XML' },
   '.svg': { type: 'static', label: 'SVG' },
   '.csv': { type: 'static', label: 'CSV' },
+  '.toml': { type: 'static', label: 'TOML' },
+  '.yaml': { type: 'static', label: 'YAML' },
+  '.yml': { type: 'static', label: 'YAML' },
+  '.ini': { type: 'static', label: 'INI' },
+  '.webmanifest': { type: 'static', label: 'Webマニフェスト' },
   '.zip': { type: 'zip', label: 'Zipプロジェクト' },
 };
 
@@ -176,9 +194,11 @@ const SUPPORTED_FORMATS = [
   { label: 'JavaScript', exts: '.js / .mjs / .cjs', note: 'Nodeで実行。Webアプリ可' },
   { label: 'TypeScript', exts: '.ts / .mts / .cts / .tsx', note: 'Nodeの型除去で実行（enum等は変換モード対応範囲）' },
   { label: 'Python', exts: '.py', note: '標準ライブラリ＋Zip内requirements.txtをpipインストール可。Webアプリ可' },
-  { label: 'HTML', exts: '.html / .htm', note: '静的ページとして表示' },
-  { label: 'CSS / JSON / テキスト等', exts: '.css / .json / .txt / .md / .xml / .svg / .csv', note: '静的ファイルとして配信' },
-  { label: 'Zipプロジェクト', exts: '.zip', note: '展開して入口を自動検出。package.json / requirements.txt の依存インストール可' },
+  { label: 'PHP / Ruby / Go', exts: '.php / .rb / .go', note: '環境にランタイムがあれば実行可（無ければ一覧に⚠️表示。PHPは内蔵サーバーで配信）' },
+  { label: 'React / Vue / Svelte等', exts: '.jsx / .vue / .svelte / .astro', note: 'Zipでアップロードし、npm run build（vite/react-scripts/vue-cli等）でビルドして配信。ビルド済みdist/build/out入りZipもそのまま可' },
+  { label: 'HTML', exts: '.html / .htm', note: '静的ページとして表示（クリーンURL・SPA・_redirects・404.html対応）' },
+  { label: 'CSS / JSON / テキスト等', exts: '.css / .json / .txt / .md / .xml / .svg / .csv / .toml / .yaml', note: '静的ファイルとして配信' },
+  { label: 'Zipプロジェクト', exts: '.zip', note: '展開して入口を自動検出。package.json / requirements.txt の依存インストール・ビルド可' },
 ];
 
 const MIME_TYPES = {
@@ -208,10 +228,22 @@ const MIME_TYPES = {
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.opus': 'audio/opus',
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
   '.pdf': 'application/pdf',
   '.wasm': 'application/wasm',
+  '.webmanifest': 'application/manifest+json',
+  '.yaml': 'text/yaml; charset=utf-8',
+  '.yml': 'text/yaml; charset=utf-8',
+  '.toml': 'text/plain; charset=utf-8',
+  '.bmp': 'image/bmp',
+  '.cur': 'image/x-icon',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.zip': 'application/zip',
 };
 
 /** Zip内でも単体でも受け付けない実行ファイル等の拡張子 */
@@ -256,6 +288,27 @@ const DANGEROUS_PATTERNS_PY = [
   { re: /\bimportlib\b/, label: 'importlibモジュール' },
 ];
 
+const DANGEROUS_PATTERNS_PHP = [
+  { re: /\b(?:shell_exec|passthru|proc_open|popen|system|exec)\s*\(/, label: '子プロセス実行（shell_exec / system 等）' },
+  { re: /`[^`]+`/, label: 'バッククォート実行' },
+  { re: /\b(?:unlink|rmdir|rename)\s*\(/, label: 'ファイル削除・移動（unlink 等）' },
+  { re: /\beval\s*\(/, label: 'eval' },
+  { re: /\bgetenv\s*\(|\$_(?:ENV|SERVER)\b/, label: '環境変数の参照（getenv / $_SERVER 等）※名前を指定した参照は可' },
+];
+const DANGEROUS_PATTERNS_RUBY = [
+  { re: /\b(?:system|exec|spawn|popen)\s*[(\s]/, label: '子プロセス実行（system / exec 等）' },
+  { re: /`[^`]+`/, label: 'バッククォート実行' },
+  { re: /\bFile\s*\.\s*(?:delete|unlink|rename)\b/, label: 'ファイル削除・移動（File.delete 等）' },
+  { re: /\bFileUtils\s*\.\s*(?:rm|rm_rf|mv)\b/, label: 'ファイル削除・移動（FileUtils.rm 等）' },
+  { re: /\beval\s*[(\s]/, label: 'eval' },
+  { re: /\bENV\s*(?:\.|\[)/, label: '環境変数の参照（ENV）※名前を指定した ENV["PORT"] 等は可' },
+];
+const DANGEROUS_PATTERNS_GO = [
+  { re: /"os\/exec"/, label: '子プロセス実行（os/exec）' },
+  { re: /\bos\s*\.\s*(?:Remove|RemoveAll|Rename)\s*\(/, label: 'ファイル削除・移動（os.Remove 等）' },
+  { re: /\bos\s*\.\s*(?:Environ|LookupEnv|Getenv)\s*\(/, label: '環境変数の参照（os.Getenv 等）※名前を指定した参照は可' },
+];
+
 /** PORT / HOST の参照だけはWebアプリ用に許可するので、チェック前に取り除く */
 function sanitizeForScan(content, type) {
   let body = String(content);
@@ -274,14 +327,32 @@ function sanitizeForScan(content, type) {
       .replace(/\benviron\s*\.\s*get\s*\(\s*['"][A-Za-z_][\w]*['"]\s*(?:,[^)]*)?\)/g, '0')
       .replace(/\benviron\s*\[\s*['"][A-Za-z_][\w]*['"]\s*\]/g, '0')
       .replace(/\bgetenv\s*\(\s*['"][A-Za-z_][\w]*['"]\s*(?:,[^)]*)?\)/g, '0');
+  } else if (type === 'php') {
+    body = body
+      .replace(/\bgetenv\s*\(\s*['"][A-Za-z_][\w]*['"]\s*\)/g, '0')
+      .replace(/\$_(?:ENV|SERVER)\s*\[\s*['"][A-Za-z_][\w]*['"]\s*\]/g, '0');
+  } else if (type === 'ruby') {
+    body = body
+      .replace(/\bENV\s*\[\s*['"][A-Za-z_][\w]*['"]\s*\]/g, '0')
+      .replace(/\bENV\s*\.\s*fetch\s*\(\s*['"][A-Za-z_][\w]*['"]\s*(?:,[^)]*)?\)/g, '0');
+  } else if (type === 'go') {
+    body = body
+      .replace(/\bos\s*\.\s*(?:Getenv|LookupEnv)\s*\(\s*"[A-Za-z_][\w]*"\s*\)/g, '0');
   }
   return body;
 }
 
 function scanDangerous(content, type = 'javascript') {
   if (type === 'html' || type === 'static') return []; // ブラウザ側でCSP sandbox付き表示のみ
-  const patterns = type === 'python' ? DANGEROUS_PATTERNS_PY : DANGEROUS_PATTERNS_JS;
-  const body = sanitizeForScan(content, type === 'typescript' ? 'javascript' : type);
+  const patterns = type === 'python' ? DANGEROUS_PATTERNS_PY
+    : type === 'php' ? DANGEROUS_PATTERNS_PHP
+      : type === 'ruby' ? DANGEROUS_PATTERNS_RUBY
+        : type === 'go' ? DANGEROUS_PATTERNS_GO
+          : DANGEROUS_PATTERNS_JS;
+  const body = sanitizeForScan(
+    content,
+    (type === 'typescript' || type === 'component') ? 'javascript' : type,
+  );
   const hits = [];
   for (const { re, label } of patterns) {
     if (re.test(body)) hits.push(label);
@@ -539,6 +610,85 @@ function checkPythonSyntax(body, selection) {
   }
 }
 
+// ---------- PHP / Ruby / Go ランタイム検出 ----------
+// 環境にあれば実行でき、無ければ一覧・起動時に分かりやすく案内する。
+// PHP_BIN / RUBY_BIN / GO_BIN で実行ファイルの場所を指定できる。
+
+const EXTRA_RUNTIMES = {
+  php: { label: 'PHP', env: 'PHP_BIN', bins: ['php'], versionArgs: ['-v'] },
+  ruby: { label: 'Ruby', env: 'RUBY_BIN', bins: ['ruby'], versionArgs: ['-v'] },
+  go: { label: 'Go', env: 'GO_BIN', bins: ['go'], versionArgs: ['version'] },
+};
+const extraRuntimeCache = new Map();
+
+function extraRuntimeInfo(kind) {
+  const def = EXTRA_RUNTIMES[kind];
+  if (!def) return null;
+  if (extraRuntimeCache.has(kind)) return extraRuntimeCache.get(kind);
+  let info = {
+    kind, label: def.label, available: false, bin: null, version: null,
+    message: `この環境には${def.label}が見つからないため、${def.label}ファイルを実行できません。`
+      + `環境に${def.label}を入れるか、環境変数 ${def.env} で実行ファイルの場所を指定してください`
+      + '（RenderのNode環境には通常入っていません。静的サイト化やNode/Python版も検討してください）',
+  };
+  const candidates = [process.env[def.env], ...def.bins].filter(Boolean);
+  for (const bin of candidates) {
+    try {
+      const result = spawnSync(bin, def.versionArgs, { encoding: 'utf8', timeout: 5000 });
+      const text = `${result.stdout || ''}${result.stderr || ''}`.trim();
+      if (result.status !== 0 || !text) continue;
+      const version = parseVersion(text);
+      info = {
+        kind,
+        label: def.label,
+        available: true,
+        bin,
+        version: version ? `${version.major}.${version.minor}.${version.patch}` : text.split('\n')[0].slice(0, 60),
+        message: null,
+      };
+      break;
+    } catch { /* 次の候補へ */ }
+  }
+  extraRuntimeCache.set(kind, info);
+  return info;
+}
+
+function extraRuntimesInfo() {
+  return {
+    php: extraRuntimeInfo('php'),
+    ruby: extraRuntimeInfo('ruby'),
+    go: extraRuntimeInfo('go'),
+  };
+}
+
+/** PHP/Ruby/Goの構文チェック（ランタイムが無い場合はスキップ） */
+function checkExtraSyntax(body, type) {
+  const info = extraRuntimeInfo(type);
+  if (!info || !info.available) return null;
+  const ext = type === 'php' ? '.php' : type === 'ruby' ? '.rb' : '.go';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-check-'));
+  const file = path.join(dir, `check${ext}`);
+  try {
+    fs.writeFileSync(file, body, 'utf8');
+    const args = type === 'php' ? ['-l', file]
+      : type === 'ruby' ? ['-c', file]
+        : ['vet', file];
+    const result = spawnSync(info.bin, args, {
+      encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024,
+      env: { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: dir, GOPATH: path.join(dir, 'gopath'), GOCACHE: path.join(dir, 'gocache') },
+    });
+    if (result.status === 0) return null;
+    // go vet は型エラー等も拾うため、構文エラーらしい場合だけ止める
+    const detail = `${result.stdout || ''}${result.stderr || ''}`.trim();
+    if (type === 'go' && !/syntax|expected|undefined: main/i.test(detail)) return null;
+    return `${info.label}の構文エラーがあります: ${detail.split('\n').slice(-3).join(' ') || '不明なエラー'}`;
+  } catch {
+    return null;
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 無視 */ }
+  }
+}
+
 // ---------- TypeScript / 構文チェック ----------
 
 /** Nodeの型除去フラグ（使えないバージョンではnull）。versionは対象Nodeのバージョン文字列 */
@@ -716,6 +866,67 @@ function parseZip(buffer) {
   return { files, totalBytes };
 }
 
+// ---------- フレームワーク / ビルド検出（React・Vue等） ----------
+//
+// package.json の依存と scripts.build からフレームワークを検出する。
+// ビルドは既知のコマンド（vite build 等）だけ許可し、シェル演算子を
+// 含む任意コマンドは実行しない（package.json経由の任意実行防止）。
+// ビルド成果物（dist/build/out）は静的サイトとして配信する。
+
+const FRAMEWORK_DEFS = [
+  { id: 'next', label: 'Next.js', deps: ['next'], output: 'out' },
+  { id: 'nuxt', label: 'Nuxt', deps: ['nuxt'], output: '.output/public' },
+  { id: 'angular', label: 'Angular', deps: ['@angular/core'], output: 'dist' },
+  { id: 'svelte', label: 'Svelte / SvelteKit', deps: ['svelte', '@sveltejs/kit'], output: 'build' },
+  { id: 'astro', label: 'Astro', deps: ['astro'], output: 'dist' },
+  { id: 'vue', label: 'Vue', deps: ['vue', '@vue/cli-service'], output: 'dist' },
+  { id: 'react', label: 'React', deps: ['react', 'react-scripts'], output: 'build' },
+  { id: 'vite', label: 'Vite', deps: ['vite'], output: 'dist' },
+  { id: 'parcel', label: 'Parcel', deps: ['parcel'], output: 'dist' },
+  { id: 'webpack', label: 'webpack', deps: ['webpack'], output: 'dist' },
+];
+const BUILD_OUTPUT_DIRS = ['dist', 'build', 'out', '.output/public'];
+const SAFE_BUILD_RE = /^(?:vite build|react-scripts build|vue-cli-service build|next build|nuxt build|nuxt generate|astro build|ng build|svelte-kit build|parcel build|webpack(?: --mode production)?|tsc(?: -b)?|rollup -c|esbuild)(?:\s+--?[A-Za-z0-9][\w-]*(?:=[\w./@:-]+)?|\s+[\w./@-]+)*$/;
+
+function validateBuildCommand(command) {
+  const cmd = String(command || '').trim().replace(/\s+/g, ' ');
+  if (!cmd) return { valid: false, command: null, error: null };
+  if (/[;&|><`$\\]|\$\(|&&|\|\|/.test(cmd) || !SAFE_BUILD_RE.test(cmd)) {
+    return {
+      valid: false,
+      command: cmd,
+      error: `安全のため、このビルドコマンドは実行できません: ${cmd}`
+        + '（vite build / react-scripts build / vue-cli-service build / astro build 等の'
+        + '既知コマンドのみ。シェル演算子を含むものは不可。ビルド済みdist/buildフォルダ入りZipならそのまま配信できます）',
+    };
+  }
+  return { valid: true, command: cmd, error: null };
+}
+
+function analyzePackageJson(pkg) {
+  if (!pkg || typeof pkg !== 'object') return null;
+  const deps = {
+    ...(pkg.dependencies && typeof pkg.dependencies === 'object' ? pkg.dependencies : {}),
+    ...(pkg.devDependencies && typeof pkg.devDependencies === 'object' ? pkg.devDependencies : {}),
+  };
+  const framework = FRAMEWORK_DEFS.find((def) => def.deps.some((d) => deps[d])) || null;
+  const buildRaw = pkg.scripts && typeof pkg.scripts.build === 'string'
+    ? pkg.scripts.build : null;
+  const build = buildRaw ? validateBuildCommand(buildRaw) : null;
+  // React+Viteのようにviteがあれば出力はdist（react-scriptsはbuild）
+  let output = framework ? framework.output : 'dist';
+  if (deps.vite) output = 'dist';
+  if (deps['react-scripts']) output = 'build';
+  return {
+    framework: framework ? framework.label : null,
+    frameworkId: framework ? framework.id : null,
+    buildCommand: build ? build.command : null,
+    buildValid: Boolean(build && build.valid),
+    buildError: build ? build.error : null,
+    buildOutput: output,
+  };
+}
+
 const ENTRY_CANDIDATES = [
   'index.js', 'server.js', 'app.js', 'main.js',
   'index.mjs', 'server.mjs', 'app.mjs', 'main.mjs',
@@ -723,7 +934,12 @@ const ENTRY_CANDIDATES = [
   'index.ts', 'server.ts', 'app.ts', 'main.ts',
   'index.mts', 'main.mts', 'index.tsx', 'main.tsx',
   'main.py', 'app.py', 'server.py', 'index.py',
-  'index.html', 'index.htm', 'public/index.html', 'dist/index.html', 'build/index.html',
+  'index.php', 'main.php', 'app.php',
+  'main.rb', 'app.rb', 'server.rb', 'index.rb',
+  'main.go', 'app.go', 'server.go',
+  // ビルド済み成果物をソースのindex.htmlより優先する
+  'dist/index.html', 'build/index.html', 'out/index.html', '.output/public/index.html',
+  'index.html', 'index.htm', 'public/index.html',
 ];
 
 function entryTypeOf(fileName) {
@@ -733,12 +949,14 @@ function entryTypeOf(fileName) {
 
 /**
  * Zip内ファイル一覧からルートとエントリーポイントを決める。
- * 戻り値: {root, entry, entryType} または {error}
+ * 戻り値: {root, entry, entryType, framework, buildCommand, buildValid,
+ *          buildError, buildOutput} または {error}
+ * - React/Vue等で scripts.build がある場合は、ビルド成果物
+ *   （dist/index.html等）を入口にする（未ビルドなら起動前にビルド）
+ * - ビルド済み成果物入りZipはそのまま静的サイトとして配信する
  */
 function detectZipEntry(files) {
   const names = files.map((f) => f.name);
-  const nameSet = new Set(names);
-  // 全ファイルが1つのトップフォルダ配下ならそこをルートにする
   let root = '';
   const tops = new Set(names.map((n) => n.split('/')[0]));
   if (tops.size === 1 && names.every((n) => n.includes('/'))) {
@@ -746,46 +964,93 @@ function detectZipEntry(files) {
   }
   const rel = (n) => (root && n.startsWith(root) ? n.slice(root.length) : n);
   const relSet = new Set(names.map(rel));
+  const withBuild = (detected, analysis) => ({
+    ...detected,
+    framework: analysis ? analysis.framework : null,
+    buildCommand: analysis ? analysis.buildCommand : null,
+    buildValid: Boolean(analysis && analysis.buildValid),
+    buildError: analysis ? analysis.buildError : null,
+    buildOutput: analysis ? analysis.buildOutput : null,
+  });
 
-  // package.json の main / start スクリプトを優先
+  // package.json の解析（フレームワーク・ビルド・main/start）
+  let pkg = null;
+  let analysis = null;
   const pkgName = names.find((n) => rel(n) === 'package.json');
   if (pkgName) {
     try {
-      const pkg = JSON.parse(files.find((f) => f.name === pkgName).data.toString('utf8'));
-      const candidates = [];
-      if (typeof pkg.main === 'string') candidates.push(pkg.main);
-      const start = pkg.scripts && typeof pkg.scripts.start === 'string' ? pkg.scripts.start : '';
-      const startMatch = start.match(/\b(?:node|python3?)\s+(?:--\S+\s+)*([^\s;&|]+\.(?:js|mjs|cjs|ts|mts|cts|tsx|py))\b/);
-      if (startMatch) candidates.push(startMatch[1]);
-      for (const cand of candidates) {
-        const clean = cand.replace(/^\.\//, '');
-        if (relSet.has(clean) && entryTypeOf(clean)) {
-          return { root, entry: clean, entryType: entryTypeOf(clean) };
-        }
-      }
+      pkg = JSON.parse(files.find((f) => f.name === pkgName).data.toString('utf8'));
+      analysis = analyzePackageJson(pkg);
     } catch { /* package.jsonが壊れていれば候補探索へ */ }
+  }
+  const builtEntry = BUILD_OUTPUT_DIRS
+    .map((dir) => `${dir}/index.html`)
+    .find((cand) => relSet.has(cand))
+    || [...relSet].find((n) => /^dist\/[^/]+\/browser\/index\.html$/.test(n))
+    || null;
+  const hasSourceEntry = [...relSet].some((n) => /^(?:src\/)?(?:main|index|App)\.(?:jsx|tsx|vue|svelte|astro|js|ts)$/.test(n))
+    || relSet.has('index.html');
+
+  if (pkg) {
+    const candidates = [];
+    if (typeof pkg.main === 'string') candidates.push(pkg.main);
+    const start = pkg.scripts && typeof pkg.scripts.start === 'string' ? pkg.scripts.start : '';
+    const startMatch = start.match(/\b(?:node|python3?|php|ruby|go run)\s+(?:--\S+\s+)*([^\s;&|]+\.(?:js|mjs|cjs|ts|mts|cts|tsx|py|php|rb|go))\b/);
+    if (startMatch) candidates.push(startMatch[1]);
+    for (const cand of candidates) {
+      const clean = cand.replace(/^\.\//, '');
+      // ビルド対象サイトの main（src/main.jsx等）はサーバー入口ではない
+      if (analysis && analysis.buildCommand && /\.(?:jsx|tsx|vue|svelte|astro)$/.test(clean)) continue;
+      if (relSet.has(clean) && entryTypeOf(clean) && entryTypeOf(clean) !== 'component') {
+        return withBuild({ root, entry: clean, entryType: entryTypeOf(clean) }, analysis);
+      }
+    }
+    // フレームワークのビルド対象: 成果物を入口にする（無ければビルドで作る）
+    if (analysis && analysis.buildCommand && (analysis.framework || hasSourceEntry)) {
+      const entry = builtEntry || `${analysis.buildOutput}/index.html`;
+      return withBuild({ root, entry, entryType: 'html' }, analysis);
+    }
+  }
+  if (builtEntry) {
+    return withBuild({ root, entry: builtEntry, entryType: 'html' }, analysis);
+  }
+
+  // 静的サイト: ルートindex.htmlが読み込むJS（main.js等）はブラウザ用なので
+  // サーバー入口にしない（package.jsonのmain/start指定がある場合は上記で優先済み）
+  if (!pkg && relSet.has('index.html')) {
+    const htmlFile = files.find((f) => f.name === 'index.html' || f.name.endsWith('/index.html'));
+    const html = htmlFile ? htmlFile.data.toString('utf8') : '';
+    const browserScripts = new Set(
+      [...html.matchAll(/<script[^>]+src=["']([^"']+)["']/gi)]
+        .map((m) => m[1].replace(/^\.\//, '').replace(/^\//, '')),
+    );
+    const serverCand = ENTRY_CANDIDATES.find((cand) => relSet.has(cand)
+      && !browserScripts.has(cand) && !cand.endsWith('.html') && !cand.endsWith('.htm'));
+    if (!serverCand) {
+      return withBuild({ root, entry: 'index.html', entryType: 'html' }, analysis);
+    }
   }
 
   for (const cand of ENTRY_CANDIDATES) {
-    if (relSet.has(cand)) return { root, entry: cand, entryType: entryTypeOf(cand) };
+    if (relSet.has(cand)) return withBuild({ root, entry: cand, entryType: entryTypeOf(cand) }, analysis);
   }
-  // ルート直下にコード/HTMLが1つだけあればそれを使う
   const rootCode = [...relSet].filter((n) => !n.includes('/')
-    && ['javascript', 'typescript', 'python', 'html'].includes(entryTypeOf(n) || ''));
+    && ['javascript', 'typescript', 'python', 'php', 'ruby', 'go', 'html']
+      .includes(entryTypeOf(n) || ''));
   if (rootCode.length === 1) {
-    return { root, entry: rootCode[0], entryType: entryTypeOf(rootCode[0]) };
+    return withBuild({ root, entry: rootCode[0], entryType: entryTypeOf(rootCode[0]) }, analysis);
   }
-  // 浅い階層の候補（src/index.js 等）を探す
   const nested = [...relSet]
-    .filter((n) => ENTRY_CANDIDATES.includes(path.posix.basename(n)))
+    .filter((n) => ENTRY_CANDIDATES.includes(path.posix.basename(n))
+      && !n.startsWith('node_modules/'))
     .sort((a, b) => a.split('/').length - b.split('/').length);
   if (nested.length) {
-    return { root, entry: nested[0], entryType: entryTypeOf(nested[0]) };
+    return withBuild({ root, entry: nested[0], entryType: entryTypeOf(nested[0]) }, analysis);
   }
   return {
     error: 'Zip内にエントリーポイントが見つかりませんでした'
-      + '（index.js / server.js / main.py / app.py / index.html 等、'
-      + 'または package.json の main を入れてください）',
+      + '（index.js / server.js / main.py / app.py / index.php / main.rb / main.go / index.html、'
+      + 'React/Vue等は package.json の scripts.build、または package.json の main を入れてください）',
   };
 }
 
@@ -921,6 +1186,7 @@ function runtimeKindOf(script) {
   const effectiveType = script.type === 'zip' ? script.entryType : script.type;
   if (effectiveType === 'python') return 'python';
   if (effectiveType === 'javascript' || effectiveType === 'typescript') return 'node';
+  if (['php', 'ruby', 'go'].includes(effectiveType)) return effectiveType;
   return null;
 }
 
@@ -1163,8 +1429,15 @@ function parseNpmDeps(rootDir, script) {
   } catch (err) {
     return { present: true, error: `package.json の形式エラー: ${err.message}`, packages: [] };
   }
-  const deps = pkg && typeof pkg.dependencies === 'object' && pkg.dependencies
-    ? pkg.dependencies : {};
+  const analysis = analyzePackageJson(pkg);
+  const includeDev = Boolean(analysis && analysis.buildCommand);
+  const deps = {
+    ...(pkg && typeof pkg.dependencies === 'object' && pkg.dependencies
+      ? pkg.dependencies : {}),
+    // ビルド対象サイト（React/Vue等）はvite等のdevDependenciesも必要
+    ...(includeDev && pkg.devDependencies && typeof pkg.devDependencies === 'object'
+      ? pkg.devDependencies : {}),
+  };
   const packages = Object.entries(deps).map(([name, spec]) => ({
     name, spec: String(spec),
   })).sort((a, b) => a.name.localeCompare(b.name));
@@ -1192,11 +1465,15 @@ function parseNpmDeps(rootDir, script) {
     warnings.push(`package.json の engines.node（${enginesNode}）を、選択中の`
       + `${resolved.runtime.label} が満たしていません。動かない場合はNodeバージョンを変えてください`);
   }
-  if (devCount > 0) {
+  if (devCount > 0 && !includeDev) {
     warnings.push(`devDependencies（${devCount}件）はインストールしません（Bot実行に必要なものは dependencies に入れてください）`);
+  }
+  if (includeDev) {
+    warnings.push('ビルド対象サイトのため devDependencies もインストールします（vite等）');
   }
   const hash = sha256(JSON.stringify({
     deps: packages,
+    includeDev,
     node: resolved.runtime ? resolved.runtime.version : (script.nodeVersion || 'auto'),
   }));
   const installedDir = path.join(rootDir, 'node_modules');
@@ -1217,6 +1494,8 @@ function parseNpmDeps(rootDir, script) {
     runtimeLabel: resolved.runtime ? resolved.runtime.label : null,
     runtimeError: resolved.error || null,
     installedAt: state.installedAt || null,
+    includeDev,
+    analysis,
   };
 }
 
@@ -1290,6 +1569,44 @@ function parsePipDeps(rootDir, script) {
   };
 }
 
+/** ビルド対象サイトの状態（React/Vue等。成果物が無ければ要ビルド） */
+function buildInfo(rootDir, script, npm) {
+  const analysis = npm && npm.analysis ? npm.analysis : null;
+  // アップロード時に検出した情報も使う（package.json編集後の再判定用）
+  const command = analysis ? analysis.buildCommand : (script.buildCommand || null);
+  if (!command) return null;
+  const output = (analysis && analysis.buildOutput) || script.buildOutput || 'dist';
+  const entry = script.entry && script.entry.startsWith(`${output}/`)
+    ? script.entry : `${output}/index.html`;
+  const outputExists = fs.existsSync(path.join(rootDir, entry));
+  const state = (script.depsState && script.depsState.build) || {};
+  // ソース側ファイルの更新でビルドし直しが必要か（簡易ハッシュ）
+  const hashParts = [command, output];
+  for (const name of ['package.json', 'index.html', 'vite.config.js', 'vite.config.ts']) {
+    try {
+      const stat = fs.statSync(path.join(rootDir, name));
+      hashParts.push(`${name}:${stat.mtimeMs}:${stat.size}`);
+    } catch { hashParts.push(`${name}:none`); }
+  }
+  const hash = sha256(hashParts.join('|'));
+  const built = outputExists && !script.buildStale
+    && (!state.hash || state.hash === hash);
+  const valid = analysis ? analysis.buildValid : Boolean(script.buildValid);
+  return {
+    present: true,
+    framework: (analysis && analysis.framework) || script.framework || null,
+    command,
+    valid,
+    error: analysis ? analysis.buildError : (script.buildError || null),
+    output,
+    entry,
+    built,
+    needsBuild: valid && !built,
+    hash,
+    builtAt: state.builtAt || null,
+  };
+}
+
 const depsInfoCache = new Map(); // scriptId -> {signature, info}
 
 function depsSignature(script) {
@@ -1313,6 +1630,10 @@ function depsSignature(script) {
   }
   parts.push(fs.existsSync(path.join(rootDir, 'node_modules')) ? 'nm:1' : 'nm:0');
   parts.push(fs.existsSync(path.join(rootDir, '.venv', 'bin', 'python')) ? 'venv:1' : 'venv:0');
+  parts.push(script.buildStale ? 'buildStale:1' : 'buildStale:0');
+  for (const dir of BUILD_OUTPUT_DIRS) {
+    parts.push(fs.existsSync(path.join(rootDir, dir, 'index.html')) ? `${dir}:1` : `${dir}:0`);
+  }
   return parts.join('|');
 }
 
@@ -1335,8 +1656,8 @@ function depsInfo(script) {
 
 function depsInfoUncached(script) {
   const empty = {
-    present: false, needsInstall: false, error: null, warnings: [],
-    npm: null, pip: null, installing: null,
+    present: false, needsInstall: false, needsBuild: false, error: null, warnings: [],
+    npm: null, pip: null, build: null, installing: null,
     autoInstall: script.autoInstall !== false,
     lastInstall: script.lastInstall || null,
     installLogs: script.lastInstallLogs || [],
@@ -1346,15 +1667,20 @@ function depsInfoUncached(script) {
   const rootDir = projectRootPath(script);
   const npm = parseNpmDeps(rootDir, script);
   const pip = parsePipDeps(rootDir, script);
+  const build = buildInfo(rootDir, script, npm);
   const parts = [npm, pip].filter(Boolean);
   const entry = installs.get(script.id);
   return {
-    present: parts.some((p) => p.count > 0),
-    needsInstall: parts.some((p) => p.needsInstall && !p.error),
-    error: parts.map((p) => p.error).filter(Boolean).join(' / ') || null,
+    present: parts.some((p) => p.count > 0) || Boolean(build),
+    needsInstall: parts.some((p) => p.needsInstall && !p.error)
+      || Boolean(build && build.needsBuild && !build.error),
+    needsBuild: Boolean(build && build.needsBuild),
+    error: [...parts.map((p) => p.error), build ? build.error : null]
+      .filter(Boolean).join(' / ') || null,
     warnings: parts.flatMap((p) => p.warnings || []),
     npm,
     pip,
+    build,
     installing: entry ? {
       startedAt: new Date(entry.startedAt).toISOString(),
       autoStart: Boolean(entry.autoStart),
@@ -1485,7 +1811,9 @@ async function performInstall(script, entry, snapshot) {
         script, entry, 'npm install を実行中…',
         tool.command,
         [...tool.prefixArgs, 'install', '--ignore-scripts', '--no-audit',
-          '--no-fund', '--omit=dev', '--loglevel=warn', '--no-progress'],
+          '--no-fund',
+          ...(snapshot.npm.includeDev ? [] : ['--omit=dev']),
+          '--loglevel=warn', '--no-progress'],
         rootDir,
         {
           ...installEnv(script, path.dirname(resolved.runtime.bin)),
@@ -1561,6 +1889,65 @@ async function performInstall(script, entry, snapshot) {
         }
       }
     }
+    // --- ビルド（React/Vue等。既知コマンドのみ） ---
+    if (!failure && snapshot.build && snapshot.build.needsBuild) {
+      const build = snapshot.build;
+      // package.jsonが編集されている可能性があるので実行直前に再検証する
+      const check = validateBuildCommand(build.command);
+      if (!check.valid) {
+        failure = check.error;
+      } else {
+        const resolved = resolveRuntime('node', script.nodeVersion || 'auto');
+        if (!resolved.runtime) {
+          failure = resolved.error;
+        } else {
+          const tool = npmToolFor(resolved.runtime);
+          if (!tool.available) {
+            failure = tool.message;
+          } else {
+            pushLog(entry, `[install] 🏗️ ビルド: ${build.framework || 'Webサイト'}`
+              + `（npm run build = ${build.command} → ${build.output}/）`);
+            const result = await runInstallStep(
+              script, entry, 'npm run build を実行中…',
+              tool.command,
+              [...tool.prefixArgs, 'run', 'build'],
+              rootDir,
+              {
+                ...installEnv(script, path.dirname(resolved.runtime.bin)),
+                NODE_ENV: 'production',
+                CI: 'true',
+                npm_config_cache: path.join(work, '.npm-cache'),
+                // 相対パス配信でも壊れないよう、対応フレームワーク向けに案内
+                BASE_URL: './',
+              },
+            );
+            if (result.error) {
+              failure = result.error
+                + '（ビルドログを確認してください。依存が足りない場合はpackage.jsonに'
+                + 'dependencies/devDependenciesを入れてください）';
+            } else if (!fs.existsSync(path.join(rootDir, build.entry))) {
+              failure = `ビルドは終わりましたが成果物（${build.entry}）が見つかりません。`
+                + '出力先が dist/build/out のどれかになるよう設定を確認してください'
+                + '（Next.jsは静的エクスポートで out/ を出す設定が必要です）';
+            } else {
+              const outSize = directorySize(path.join(rootDir, build.output), DEPS_MAX_BYTES);
+              if (outSize > DEPS_MAX_BYTES) {
+                failure = `ビルド成果物が大きすぎます（上限${Math.round(DEPS_MAX_BYTES / 1024 / 1024)}MB）`;
+              } else {
+                script.entry = build.entry;
+                script.entryType = 'html';
+                script.buildStale = false;
+                script.depsState = {
+                  ...(script.depsState || {}),
+                  build: { hash: build.hash, builtAt: new Date().toISOString() },
+                };
+                pushLog(entry, `[install] ✅ ビルド完了（${build.entry}・約${Math.max(1, Math.round(outSize / 1024))}KB）`);
+              }
+            }
+          }
+        }
+      }
+    }
   } catch (err) {
     failure = `インストール中にエラーが発生しました: ${err.message}`;
   }
@@ -1624,6 +2011,12 @@ function installScript(id, options) {
     };
   }
   const snapshot = depsInfo(script);
+  if (opts.force) {
+    if (snapshot.npm && snapshot.npm.count) snapshot.npm.needsInstall = true;
+    if (snapshot.pip && snapshot.pip.count) snapshot.pip.needsInstall = true;
+    if (snapshot.build && snapshot.build.valid) snapshot.build.needsBuild = true;
+    snapshot.needsInstall = true;
+  }
   if (snapshot.error) return { ok: false, error: snapshot.error };
   if (!snapshot.present) {
     return {
@@ -1699,7 +2092,9 @@ function publicScript(script) {
   const kind = scriptKind(script);
   const runtimeKind = runtimeKindOf(script);
   const selection = runtimeSelectionOf(script);
-  const resolved = runtimeKind ? resolveRuntime(runtimeKind, selection) : null;
+  const resolved = (runtimeKind === 'node' || runtimeKind === 'python')
+    ? resolveRuntime(runtimeKind, selection) : null;
+  const extra = EXTRA_RUNTIMES[runtimeKind] ? extraRuntimeInfo(runtimeKind) : null;
   return {
     id: script.id,
     name: script.name,
@@ -1713,10 +2108,13 @@ function publicScript(script) {
     runtimeSelection: selection,
     runtimeLabel: !runtimeKind
       ? '静的ファイル（ランタイム不要）'
-      : resolved.runtime
-        ? resolved.runtime.label
-        : `⚠️ 選択したバージョン（${selection}）は未インストール`,
-    runtimeAvailable: !runtimeKind || Boolean(resolved.runtime),
+      : extra
+        ? (extra.available ? `${extra.label} ${extra.version}` : `⚠️ ${extra.label}未インストール`)
+        : resolved.runtime
+          ? resolved.runtime.label
+          : `⚠️ 選択したバージョン（${selection}）は未インストール`,
+    runtimeAvailable: !runtimeKind || Boolean(extra ? extra.available : resolved.runtime),
+    framework: script.framework || null,
     autoRestart: Boolean(script.autoRestart),
     autoInstall: script.autoInstall !== false,
     envVarNames: Object.keys(script.envVars || {}),
@@ -1725,9 +2123,13 @@ function publicScript(script) {
     restartCount: run ? (run.restartCount || 0) : 0,
     restarting: Boolean(run && run.restartTimer),
     typeLabel: script.type === 'zip'
-      ? `Zipプロジェクト（${script.entryType === 'python' ? 'Python'
-        : script.entryType === 'html' ? '静的サイト'
-          : script.entryType === 'typescript' ? 'TypeScript' : 'JavaScript'}）`
+      ? `Zipプロジェクト（${script.framework
+        || (script.entryType === 'python' ? 'Python'
+          : script.entryType === 'html' ? '静的サイト'
+            : script.entryType === 'typescript' ? 'TypeScript'
+              : script.entryType === 'php' ? 'PHP'
+                : script.entryType === 'ruby' ? 'Ruby'
+                  : script.entryType === 'go' ? 'Go' : 'JavaScript')}）`
       : (TYPES[script.ext] ? TYPES[script.ext].label : script.type),
     entry: script.entry || null,
     fileCount: script.fileCount || null,
@@ -1770,6 +2172,8 @@ function listScripts() {
     runningWeb: runningCountOfKind('web'),
     runningBot: runningCountOfKind('bot'),
     formats: SUPPORTED_FORMATS,
+    samples: sampleSiteList(),
+    extraRuntimes: extraRuntimesInfo(),
     runtimes: runtimeCatalog(),
     limits: {
       maxScriptBytes: MAX_SCRIPT_BYTES,
@@ -1835,12 +2239,16 @@ function prepareProjectFiles(files, totalBytes, kind, nodeVersion, pythonVersion
   const detected = detectZipEntry(parsed.files);
   if (detected.error) return { error: detected.error };
   if (kind === 'bot' && detected.entryType === 'html') {
-    return { error: '入口がHTMLの静的サイトはWebサイト用のみです。Bot用にはJS/TS/Pythonが入口のプロジェクトを選んでください' };
+    return { error: '入口がHTMLの静的サイトはWebサイト用のみです。Bot用にはJS/TS/Python/PHP/Ruby/Goが入口のプロジェクトを選んでください' };
   }
+  if (detected.buildError) return { error: detected.buildError };
   // プロジェクト内のコードファイルは全部危険チェックする
+  // （node_modules等の同梱ライブラリ・ビルド成果物は対象外）
   for (const file of parsed.files) {
+    if (/(^|\/)(node_modules|\.venv|dist|build|out|\.next|\.output)\//.test(file.name)) continue;
     const fileInfo = typeOfName(file.name);
-    if (!fileInfo || !['javascript', 'typescript', 'python'].includes(fileInfo.type)) continue;
+    if (!fileInfo || !['javascript', 'typescript', 'python', 'php', 'ruby', 'go', 'component']
+      .includes(fileInfo.type)) continue;
     const dangerous = scanDangerous(file.data.toString('utf8'), fileInfo.type);
     if (dangerous.length > 0) {
       return {
@@ -1861,12 +2269,20 @@ function prepareProjectFiles(files, totalBytes, kind, nodeVersion, pythonVersion
   } else if (entryFile && detected.entryType === 'python') {
     const syntaxError = checkPythonSyntax(entryFile.data.toString('utf8'), pythonVersion);
     if (syntaxError) return { error: syntaxError };
+  } else if (entryFile && ['php', 'ruby', 'go'].includes(detected.entryType)) {
+    const syntaxError = checkExtraSyntax(entryFile.data.toString('utf8'), detected.entryType);
+    if (syntaxError) return { error: syntaxError };
   }
   return {
     size: parsed.totalBytes,
     root: detected.root,
     entry: detected.entry,
     entryType: detected.entryType,
+    framework: detected.framework || null,
+    buildCommand: detected.buildCommand || null,
+    buildValid: Boolean(detected.buildValid),
+    buildError: detected.buildError || null,
+    buildOutput: detected.buildOutput || null,
     fileCount: parsed.files.length,
     commit(target) {
       // 一時フォルダへ展開してから入れ替える（失敗時は元のまま）
@@ -1904,8 +2320,14 @@ function prepareProjectFiles(files, totalBytes, kind, nodeVersion, pythonVersion
 
 function prepareContent(fileName, info, content, contentBase64, kind, nodeVersion, pythonVersion) {
   // 静的HTML/ファイルはWebサイト用のみ（Bot用にはできない）
-  if (kind === 'bot' && (info.type === 'html' || info.type === 'static')) {
-    return { error: 'HTML・静的ファイルはWebサイト用のみです。Bot用にはJS/TS/Python/Zipコードを選んでください' };
+  if (kind === 'bot' && (info.type === 'html' || info.type === 'static' || info.type === 'component')) {
+    return { error: 'HTML・静的ファイルはWebサイト用のみです。Bot用にはJS/TS/Python/PHP/Ruby/Go/Zipコードを選んでください' };
+  }
+  if (info.type === 'component') {
+    return {
+      error: 'React/Vue等のコンポーネント単体では実行できません。package.json（scripts.build）'
+        + 'と一緒のZipプロジェクトでアップロードしてください（ビルドして配信します）',
+    };
   }
   if (info.type === 'zip') {
     const buffer = Buffer.from(String(contentBase64 || ''), 'base64');
@@ -1932,6 +2354,9 @@ function prepareContent(fileName, info, content, contentBase64, kind, nodeVersio
     if (syntaxError) return { error: syntaxError };
   } else if (info.type === 'python') {
     const syntaxError = checkPythonSyntax(body, pythonVersion);
+    if (syntaxError) return { error: syntaxError };
+  } else if (['php', 'ruby', 'go'].includes(info.type)) {
+    const syntaxError = checkExtraSyntax(body, info.type);
     if (syntaxError) return { error: syntaxError };
   } else if (info.ext === '.json') {
     try { JSON.parse(body); } catch (err) {
@@ -1963,7 +2388,8 @@ function validateUploadName(name) {
   if (!info || fileName.length > 100 || /[/\\]/.test(fileName)) {
     return {
       error: '対応形式は JavaScript（.js/.mjs/.cjs）/ TypeScript（.ts/.mts/.cts/.tsx）'
-        + ' / Python（.py）/ HTML・CSS・JSON等の静的ファイル / Zipプロジェクト（.zip）です',
+        + ' / Python（.py）/ PHP（.php）/ Ruby（.rb）/ Go（.go）'
+        + ' / HTML・CSS・JSON等の静的ファイル / Zipプロジェクト（.zip）です',
     };
   }
   return { fileName, info };
@@ -2024,6 +2450,12 @@ function createScript(fileName, info, prepared, kind, nodeVersion, pythonVersion
     root: prepared.root,
     entry: prepared.entry,
     entryType: prepared.entryType,
+    framework: prepared.framework || null,
+    buildCommand: prepared.buildCommand || null,
+    buildValid: Boolean(prepared.buildValid),
+    buildError: prepared.buildError || null,
+    buildOutput: prepared.buildOutput || null,
+    buildStale: false,
     fileCount: prepared.fileCount,
     uploadedAt: new Date().toISOString(),
     updatedAt: null,
@@ -2118,6 +2550,58 @@ function uploadProject(filesInput, options) {
     projectName, { type: 'zip', ext: '.zip' }, prepared,
     kind, nodeVersion, pythonVersion, opts, envCheck.envVars,
   );
+}
+
+/**
+ * サンプルサイト集からワンタップで作成する（/runner）。
+ * 作成後は通常プロジェクトと同じく編集・公開できる。
+ * options: {autoStart (既定true)}
+ */
+async function createSampleSite(sampleId, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const sample = findSampleSite(String(sampleId || ''));
+  if (!sample) return { ok: false, error: 'そのサンプルは見つかりませんでした' };
+  if (scripts.length >= MAX_SCRIPTS) {
+    return { ok: false, error: `保存できるのは${MAX_SCRIPTS}件までです。不要なファイルを削除してください` };
+  }
+  const files = sample.files.map((f) => ({
+    name: f.name,
+    data: Buffer.from(f.content, 'utf8'),
+  }));
+  const totalBytes = files.reduce((sum, f) => sum + f.data.length, 0);
+  const prepared = prepareProjectFiles(files, totalBytes, 'web', 'auto', 'auto');
+  if (prepared.error) return { ok: false, error: prepared.error };
+  const created = createScript(
+    sample.projectName, { type: 'zip', ext: '.zip' }, prepared,
+    'web', 'auto', 'auto', { autoInstall: true }, {},
+  );
+  if (!created.ok) return created;
+  const script = findScript(created.script.id);
+  if (opts.autoStart === false) {
+    return {
+      ok: true,
+      message: `「${sample.label}」を作成しました。「起動」を押してください`,
+      script: publicScript(script),
+    };
+  }
+  const started = await runScript(script.id);
+  if (!started.ok) {
+    return {
+      ok: true,
+      warning: true,
+      message: `「${sample.label}」を作成しましたが、起動できませんでした: ${started.error}`,
+      script: publicScript(script),
+    };
+  }
+  const deps = depsInfo(script);
+  return {
+    ok: true,
+    message: deps.installing
+      ? `「${sample.label}」を作成しました。依存インストールとビルドが終わったら自動で起動します（ログで確認できます）`
+      : `「${sample.label}」を作成して起動しました。「Webで開く」から見られます（公開は既定OFF）`,
+    installing: Boolean(deps.installing),
+    script: publicScript(script),
+  };
 }
 
 /**
@@ -2306,6 +2790,12 @@ function replaceScript(id, name, content, contentBase64) {
   script.root = prepared.root;
   script.entry = prepared.entry;
   script.entryType = prepared.entryType;
+  script.framework = prepared.framework || null;
+  script.buildCommand = prepared.buildCommand || null;
+  script.buildValid = Boolean(prepared.buildValid);
+  script.buildError = prepared.buildError || null;
+  script.buildOutput = prepared.buildOutput || null;
+  script.buildStale = false;
   script.fileCount = prepared.fileCount;
   script.updatedAt = new Date().toISOString();
   const run = running.get(script.id);
@@ -2348,7 +2838,7 @@ function listEditableFiles(script) {
       if (files.length >= MAX_ZIP_FILES) return;
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (!['node_modules', '.venv'].includes(entry.name)) walk(path.join(dir, entry.name), relPath);
+        if (!['node_modules', '.venv', 'dist', 'build', 'out', '.next', '.output'].includes(entry.name)) walk(path.join(dir, entry.name), relPath);
       } else if (entry.isFile() && EDITABLE_EXTS.has(path.extname(entry.name).toLowerCase())) {
         let size = 0;
         try { size = fs.statSync(path.join(dir, entry.name)).size; } catch { /* 無視 */ }
@@ -2441,6 +2931,9 @@ function updateScriptCode(id, filePath, content) {
   } else if (info.type === 'python') {
     const syntaxError = checkPythonSyntax(body, script.pythonVersion || 'auto');
     if (syntaxError) return { ok: false, error: syntaxError };
+  } else if (['php', 'ruby', 'go'].includes(info.type)) {
+    const syntaxError = checkExtraSyntax(body, info.type);
+    if (syntaxError) return { ok: false, error: syntaxError };
   } else if (info.ext === '.json') {
     try { JSON.parse(body); } catch (err) {
       return { ok: false, error: `JSONの形式エラーがあります: ${err.message}` };
@@ -2468,6 +2961,11 @@ function updateScriptCode(id, filePath, content) {
   script.updatedAt = new Date().toISOString();
   const manifestChanged = ['package.json', 'requirements.txt']
     .includes(path.posix.basename(target.relPath));
+  // ビルド対象サイトはソース編集で要再ビルドにする（成果物フォルダ内は除く）
+  if (script.buildCommand
+    && !BUILD_OUTPUT_DIRS.some((dir) => target.relPath.startsWith(`${dir}/`))) {
+    script.buildStale = true;
+  }
   const run = running.get(script.id);
   let note = '';
   if (run && !run.static) {
@@ -2484,7 +2982,7 @@ function updateScriptCode(id, filePath, content) {
     ok: true,
     message: `「${target.relPath}」を保存しました${note ? `。${note}` : ''}`
       + (manifestChanged && depsInfo(script).needsInstall
-        ? '。依存パッケージが変わったため「📦 インストール」が必要です'
+        ? '。依存パッケージ／ビルドが変わったため「📦 インストール」が必要です'
           + (script.autoInstall !== false ? '（自動インストールONなら次回起動前に自動で入ります）' : '')
         : ''),
     code: { id: script.id, name: script.name, path: target.relPath, content: body },
@@ -2738,6 +3236,31 @@ async function spawnInto(script, entry) {
       PYTHONNOUSERSITE: '1',
     };
     note = `${py.label}${useVenv ? '・.venv（pipインストール済み）' : ''}・メモリ上限${PYTHON_MEMORY_MB}MB`;
+  } else if (['php', 'ruby', 'go'].includes(effectiveType)) {
+    const info = extraRuntimeInfo(effectiveType);
+    if (!info.available) return { error: info.message };
+    command = info.bin;
+    env = { ...baseEnv };
+    if (effectiveType === 'php') {
+      // PHP内蔵サーバーで配信（Zipはプロジェクトルート、単体はそのファイルをルーターに）
+      const docRoot = isZip ? rootDir : work;
+      args = ['-d', `memory_limit=${memoryMbForNext()}M`,
+        '-S', `127.0.0.1:${port}`, '-t', docRoot];
+      if (!isZip) args.push(entryPath);
+      else if (script.entry && script.entry !== 'index.php') args.push(entryPath);
+      note = `${info.label} ${info.version}・内蔵サーバー`;
+    } else if (effectiveType === 'ruby') {
+      args = [entryPath, String(port)];
+      note = `${info.label} ${info.version}`;
+    } else {
+      // Go: go run（キャッシュは作業フォルダ内、モジュール取得はしない）
+      args = ['run', entryPath, String(port)];
+      env.GOCACHE = path.join(work, '.gocache');
+      env.GOPATH = path.join(work, '.gopath');
+      env.GOPROXY = 'off';
+      env.GOFLAGS = '-mod=mod';
+      note = `${info.label} ${info.version}・go run`;
+    }
   } else {
     const resolved = resolveRuntime('node', script.nodeVersion || 'auto');
     if (!resolved.runtime) return { error: resolved.error };
@@ -2878,7 +3401,9 @@ async function runScript(id) {
   fs.mkdirSync(work, { recursive: true });
   const isZip = script.type === 'zip';
   const effectiveType = isZip ? script.entryType : script.type;
-  if (isZip && !fs.existsSync(path.join(projectRootPath(script), script.entry))) {
+  // ビルド対象サイトは成果物がまだ無くてもよい（下のインストール/ビルドで作る）
+  if (isZip && !script.buildCommand
+    && !fs.existsSync(path.join(projectRootPath(script), script.entry))) {
     return { ok: false, error: '展開済みファイルが見つかりません。再アップロードしてください' };
   }
   if (kind === 'bot' && (effectiveType === 'html' || effectiveType === 'static')) {
@@ -2903,7 +3428,7 @@ async function runScript(id) {
     }
     return {
       ok: false,
-      error: '依存パッケージが未インストールです。先に「📦 インストール」を押してください'
+      error: '依存パッケージのインストール／ビルドが未完了です。先に「📦 インストール」を押してください'
         + '（自動インストールをONにすると起動前に自動で入ります）',
       script: publicScript(script),
     };
@@ -3118,6 +3643,47 @@ function publicRateLimited(req, id) {
 }
 
 /**
+ * Netlify形式の _redirects を読む（内部パスのみ・200/301/302/307/308）。
+ * 例: /old /new 301 ／ /api/* /api/:splat 200 ／ /* /index.html 200
+ */
+function parseRedirects(serveRoot) {
+  const rules = [];
+  for (const name of ['_redirects', 'public/_redirects']) {
+    let raw = null;
+    try { raw = fs.readFileSync(path.join(serveRoot, name), 'utf8'); } catch { continue; }
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length < 2) continue;
+      const [from, to] = parts;
+      const status = Number(parts[2]) || 301;
+      if (!from.startsWith('/') || !to.startsWith('/') || to.startsWith('//')) continue;
+      if (![200, 301, 302, 307, 308].includes(status)) continue;
+      rules.push({ from, to, status });
+      if (rules.length >= 100) break;
+    }
+    if (rules.length) break;
+  }
+  return rules;
+}
+
+function matchRedirect(rules, pathname) {
+  for (const rule of rules) {
+    if (rule.from.endsWith('/*')) {
+      const prefix = rule.from.slice(0, -1); // '/api/'
+      if (pathname.startsWith(prefix)) {
+        const splat = pathname.slice(prefix.length);
+        return { to: rule.to.replace(':splat', splat), status: rule.status };
+      }
+    } else if (rule.from === pathname) {
+      return { to: rule.to, status: rule.status };
+    }
+  }
+  return null;
+}
+
+/**
  * Webアプリへのリクエストを処理する。
  * mode: 'owner'（/runner/app/<id>/、呼び出し側でオーナー認証済み）
  *       'public'（/app/<id>/、公開ONかつ起動中のときだけ）
@@ -3159,37 +3725,87 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
   // 静的ファイル / 静的サイト（Zip）
   if (entry.static) {
     let filePath = null;
+    let statusOverride = 200;
     if (script.type === 'zip') {
-      // 入口が public/index.html 等の場合はそのフォルダを配信ルートにする
+      // 入口が dist/index.html 等の場合はそのフォルダを配信ルートにする
       const entryDir = path.posix.dirname(script.entry || 'index.html');
       const serveRoot = path.resolve(path.join(
         projectRootPath(script),
         entryDir === '.' ? '' : entryDir,
       ));
+      const projectRoot = path.resolve(projectRootPath(script));
       let relPath;
       try { relPath = decodeURIComponent(cleanSub).replace(/^\/+/, ''); } catch {
         sendAppHtml(res, 400, '不正なURLです', 'URLを確認してください。');
         return true;
       }
+      const inside = (candidate) => candidate === serveRoot
+        || candidate.startsWith(serveRoot + path.sep);
+      const resolveRel = (rel) => {
+        const candidate = path.resolve(path.join(serveRoot, rel));
+        return inside(candidate) ? candidate : null;
+      };
+      const isFile = (candidate) => {
+        try { return Boolean(candidate) && fs.statSync(candidate).isFile(); } catch { return false; }
+      };
       if (!relPath) relPath = path.posix.basename(script.entry || 'index.html');
-      filePath = path.join(serveRoot, relPath);
-      // 配信ルート外への脱出防止
-      if (!filePath.startsWith(serveRoot + path.sep) && filePath !== serveRoot) {
-        sendAppHtml(res, 404, '見つかりません', 'そのファイルはありません。');
+
+      // _redirects（配信ルート→プロジェクトルートの順で探す）
+      let redirectRules = parseRedirects(serveRoot);
+      if (!redirectRules.length && serveRoot !== projectRoot) {
+        redirectRules = parseRedirects(projectRoot);
+      }
+      const redirect = matchRedirect(redirectRules, `/${relPath}`);
+      if (redirect && redirect.status !== 200) {
+        const prefix = mode === 'public' ? `/app/${script.id}` : `/runner/app/${script.id}`;
+        res.writeHead(redirect.status, { Location: prefix + redirect.to });
+        res.end();
         return true;
       }
-      try {
-        if (fs.statSync(filePath).isDirectory()) {
-          filePath = path.join(filePath, 'index.html');
-        }
-      } catch { /* 下の存在確認へ */ }
-      if (!fs.existsSync(filePath)) {
-        // SPA用フォールバック: 拡張子のないパスは入口HTMLを返す
-        if (!path.posix.extname(relPath)) {
-          filePath = path.join(projectRootPath(script), script.entry);
-        } else {
-          sendAppHtml(res, 404, '見つかりません', 'そのファイルはありません。');
+      if (redirect && redirect.status === 200) {
+        relPath = redirect.to.replace(/^\/+/, '') || path.posix.basename(script.entry || 'index.html');
+      }
+
+      // 通常ファイル → ディレクトリindex → クリーンURL（/about → about.html）
+      const candidates = [
+        relPath,
+        `${relPath.replace(/\/$/, '')}/index.html`,
+        `${relPath.replace(/\/$/, '')}/index.htm`,
+      ];
+      if (!path.posix.extname(relPath)) {
+        candidates.push(`${relPath}.html`, `${relPath}.htm`);
+      }
+      for (const cand of candidates) {
+        const resolved = resolveRel(cand);
+        if (isFile(resolved)) { filePath = resolved; break; }
+      }
+      if (!filePath) {
+        if (relPath.startsWith('api/')) {
+          // APIパスはHTMLではなくJSONで404（フロントのfetchが壊れないように）
+          res.writeHead(404, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end(JSON.stringify({ error: 'not found', path: `/${relPath}` }));
           return true;
+        }
+        const accept = String(req.headers.accept || '');
+        const wantsHtml = !accept || accept.includes('text/html') || accept.includes('*/*');
+        if (!path.posix.extname(relPath) && wantsHtml) {
+          // SPA用フォールバック: 拡張子のないパスは入口HTMLを返す
+          filePath = path.join(projectRoot, script.entry);
+        } else {
+          // カスタム404ページがあれば使う
+          const custom404 = ['404.html', '404.htm']
+            .map((name) => resolveRel(name)).find(isFile);
+          if (custom404) {
+            filePath = custom404;
+            statusOverride = 404;
+          } else {
+            sendAppHtml(res, 404, '見つかりません', 'そのファイルはありません。');
+            return true;
+          }
         }
       }
     } else {
@@ -3211,32 +3827,56 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
     // ETagで再検証させ、変わっていなければ304（本文なし）で返す。
     // ファイル全体をメモリに読まずストリーム配信する。
     const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+    // ハッシュ付きアセット（Vite等の assets/index-AbCd1234.js）は長期キャッシュ可
+    const hashedAsset = /[-.][A-Za-z0-9_-]{8,}\.[a-z0-9]+$/i.test(path.basename(filePath));
     const headers = {
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Content-Length': stat.size,
       ETag: etag,
       'Last-Modified': stat.mtime.toUTCString(),
-      'Cache-Control': 'no-cache',
+      'Cache-Control': hashedAsset && statusOverride === 200
+        ? 'public, max-age=31536000, immutable' : 'no-cache',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'Access-Control-Allow-Origin': '*',
+      'Accept-Ranges': 'bytes',
     };
     if (ext === '.html' || ext === '.htm' || ext === '.svg') {
       // 公開ページのスクリプトから管理API等を操作できないよう隔離する
       headers['Content-Security-Policy'] =
         'sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads';
     }
-    if (req.headers['if-none-match'] === etag) {
+    if (req.headers['if-none-match'] === etag && statusOverride === 200) {
       res.writeHead(304, headers);
       res.end();
       return true;
     }
-    res.writeHead(200, headers);
-    if (req.method === 'HEAD') {
+    // Rangeリクエスト（動画・音声のシーク等）
+    let startByte = 0;
+    let endByte = stat.size - 1;
+    let status = statusOverride;
+    const range = String(req.headers.range || '').match(/^bytes=(\d*)-(\d*)$/);
+    if (range && stat.size > 0 && statusOverride === 200) {
+      if (range[1] === '' && range[2] !== '') {
+        startByte = Math.max(0, stat.size - Number(range[2]));
+      } else {
+        startByte = Number(range[1]) || 0;
+        if (range[2] !== '') endByte = Math.min(endByte, Number(range[2]));
+      }
+      if (startByte > endByte || startByte >= stat.size) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return true;
+      }
+      status = 206;
+      headers['Content-Range'] = `bytes ${startByte}-${endByte}/${stat.size}`;
+    }
+    headers['Content-Length'] = Math.max(0, endByte - startByte + 1);
+    res.writeHead(status, headers);
+    if (req.method === 'HEAD' || stat.size === 0) {
       res.end();
       return true;
     }
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(filePath, { start: startByte, end: endByte });
     stream.on('error', () => res.destroy());
     stream.pipe(res);
     return true;
@@ -3339,8 +3979,49 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
   return true;
 }
 
+/**
+ * WebSocket等のUpgradeリクエストを起動中Webアプリへプロキシする。
+ * mode='public' は公開ONかつ起動中のみ。ownerは呼び出し側で認証済み前提。
+ * 管理セッションCookie・Authorizationはアプリへ渡さない。
+ */
+function handleAppUpgrade(req, socket, head, id, subPath, search, mode) {
+  const script = findScript(id);
+  const entry = script ? running.get(script.id) : null;
+  const allowed = script && scriptKind(script) === 'web' && entry && !entry.static
+    && entry.child && entry.port
+    && (mode !== 'public' || script.public);
+  if (!allowed) {
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return true;
+  }
+  const upstream = net.connect(entry.port, '127.0.0.1', () => {
+    const headers = { ...req.headers };
+    delete headers.cookie;
+    delete headers.authorization;
+    headers.host = `127.0.0.1:${entry.port}`;
+    headers['x-forwarded-for'] = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '');
+    headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || 'http';
+    headers['x-forwarded-host'] = req.headers.host || '';
+    headers['x-forwarded-prefix'] = mode === 'public' ? `/app/${script.id}` : `/runner/app/${script.id}`;
+    const lines = [`${req.method} ${(subPath || '/') + (search || '')} HTTP/${req.httpVersion}`];
+    for (const [name, value] of Object.entries(headers)) {
+      if (Array.isArray(value)) value.forEach((v) => lines.push(`${name}: ${v}`));
+      else if (value !== undefined) lines.push(`${name}: ${value}`);
+    }
+    upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
+    if (head && head.length) upstream.write(head);
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  });
+  upstream.on('error', () => socket.destroy());
+  socket.on('error', () => upstream.destroy());
+  return true;
+}
+
 module.exports = {
   listScripts,
+  createSampleSite,
   uploadScript,
   uploadProject,
   createTtsBot,
@@ -3364,6 +4045,10 @@ module.exports = {
   getScriptLogs,
   isPublicRunning,
   handleAppRequest,
+  handleAppUpgrade,
+  extraRuntimesInfo,
+  validateBuildCommand,
+  analyzePackageJson,
   scanDangerous,
   pythonInfo,
   parseZip,

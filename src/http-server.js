@@ -3,7 +3,7 @@
 const http = require('http');
 const { issueCode, accountAgeDays } = require('./auth-code');
 const { getSettings, isOwnerId } = require('./settings');
-const { handleAdminRoute } = require('./admin');
+const { handleAdminRoute, handleAdminUpgrade } = require('./admin');
 
 /**
  * Render無料枠のWebサービスとしてポートを開く簡易HTTPサーバー。
@@ -217,6 +217,9 @@ function startHttpServer({ onError, client, sendLog } = {}) {
       return handleIssue(req, res, onError);
     }
     return sendJson(res, 404, { ok: false, error: 'not found' });
+  });
+  server.on('upgrade', (req, socket, head) => {
+    handleAdminUpgrade(req, socket, head);
   });
   server.on('error', (err) => {
     if (onError) {
