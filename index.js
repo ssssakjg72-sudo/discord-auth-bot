@@ -20,6 +20,14 @@
  *   - 新規アカウント参加のログ＋任意で自動キック
  *   - 連投・メンション連打の削除＋タイムアウト
  *
+ * オーナー（環境変数 OWNER_ID、既定値は settings.js 参照）:
+ *   - 嵐対策・スパム対策・サブ垢チェックの対象外（嵐モード中の認証停止も受けない）
+ *   - 管理コマンドは管理者権限がなくても実行でき、/オーナー確認 はオーナー専用
+ *
+ * エラー時:
+ *   - ユーザーには汎用メッセージ＋エラーIDを表示し、詳細（発生箇所・ユーザー・
+ *     エラー内容・スタックトレース）は管理ログチャンネルとコンソールへ出す
+ *
  * 参加リクエスト（メンバーシップスクリーニング）について:
  *   DiscordのBot APIではスクリーニングの承認・却下はできない。
  *   そのため「参加は即時（スクリーニング無効）→ Web認証が通った人に自動でロール付与」
@@ -42,7 +50,8 @@ const {
   Routes,
 } = require('discord.js');
 const { verifyCode, accountAgeDays, accountCreatedAt } = require('./src/auth-code');
-const { getSettings, saveSettings } = require('./src/settings');
+const { randomUUID } = require('crypto');
+const { getSettings, saveSettings, OWNER_ID, isOwnerId } = require('./src/settings');
 const { startHttpServer } = require('./src/http-server');
 const { createRaidProtection, isRaidActive, raidRemainingMinutes } = require('./src/raid');
 
@@ -92,6 +101,12 @@ const commands = [
     .addBooleanOption((o) =>
       o.setName('嵐モード解除').setDescription('ONにすると発動中の嵐モードを今すぐ解除します').setRequired(false),
     ),
+  new SlashCommandBuilder()
+    .setName('オーナー確認')
+    .setDescription('オーナー判定と現在の設定・ログ送信を確認します（オーナー専用）')
+    .addBooleanOption((o) =>
+      o.setName('ログテスト').setDescription('ONにすると管理ログチャンネルへテスト送信します').setRequired(false),
+    ),
 ].map((c) => c.toJSON());
 
 async function registerCommands() {
@@ -113,29 +128,172 @@ function authPageUrl() {
 }
 
 async function sendLog(guild, settings, embed) {
-  if (!settings.logChannelId) return;
+  if (!guild || !settings || !settings.logChannelId) return false;
   try {
     const channel = await guild.channels.fetch(settings.logChannelId);
-    if (channel && channel.isTextBased()) await channel.send({ embeds: [embed] });
+    if (!channel || !channel.isTextBased()) {
+      console.warn(`管理ログの送信先がテキストチャンネルではありません: guild=${guild.id} channel=${settings.logChannelId}`);
+      return false;
+    }
+    await channel.send({ embeds: [embed] });
+    return true;
   } catch (err) {
-    console.warn('認証ログの送信に失敗:', err.message);
+    // ログ送信自体の失敗は管理ログへ出せないため、コンソール（Render Logs）に詳細を残す。
+    console.error(
+      `管理ログの送信に失敗: guild=${guild.id} channel=${settings.logChannelId}`,
+      err,
+    );
+    return false;
   }
+}
+
+function truncate(text, maxLength) {
+  const value = String(text ?? '');
+  return value.length > maxLength ? `${value.slice(0, maxLength - 1)}…` : value;
+}
+
+function sanitizeForLog(text) {
+  let value = String(text ?? '');
+  // 万一エラー文に秘密情報が混ざっても、管理ログへそのまま出さない。
+  for (const secret of [BOT_TOKEN, AUTH_SECRET]) {
+    if (secret) value = value.split(secret).join('[REDACTED]');
+  }
+  return value
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/((?:access_token|bot_token|auth_secret|token|password)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]');
+}
+
+function errorSummary(err) {
+  if (!err) return '不明なエラー';
+  const parts = [];
+  if (err.name) parts.push(err.name);
+  if (err.message) parts.push(err.message);
+  if (err.code !== undefined) parts.push(`code=${err.code}`);
+  if (err.status !== undefined) parts.push(`status=${err.status}`);
+  if (err.rawError && err.rawError.message && err.rawError.message !== err.message) {
+    parts.push(`raw=${err.rawError.message}`);
+  }
+  return sanitizeForLog(parts.join(': ') || String(err));
+}
+
+/**
+ * エラーの詳細をコンソールと管理ログチャンネルへ出し、照合用エラーIDを返す。
+ * ユーザー画面には詳細を出さず、このIDだけを添える想定。
+ */
+async function reportError(context, err, { guild = null, settings = null, details = null } = {}) {
+  const errorId = randomUUID().slice(0, 8);
+  console.error(`[エラーID:${errorId}] ${context}:`, err);
+
+  if (guild) {
+    try {
+      const effectiveSettings = settings || getSettings(guild.id);
+      const fields = [
+        { name: 'エラーID', value: errorId, inline: true },
+        { name: '発生箇所', value: truncate(sanitizeForLog(context), 1024), inline: true },
+        { name: 'エラー', value: truncate(errorSummary(err), 1024) },
+      ];
+      if (details) {
+        fields.push({ name: '詳細', value: truncate(sanitizeForLog(details), 1024) });
+      }
+      if (err && err.stack) {
+        fields.push({
+          name: 'スタックトレース',
+          value: truncate(`\`\`\`\n${sanitizeForLog(err.stack)}\n\`\`\``, 1024),
+        });
+      }
+      await sendLog(
+        guild,
+        effectiveSettings,
+        new EmbedBuilder()
+          .setTitle('🚨 Botエラー')
+          .setColor(0xed4245)
+          .addFields(fields)
+          .setTimestamp(),
+      );
+    } catch (logErr) {
+      console.error(`[エラーID:${errorId}] 管理ログへのエラー詳細送信に失敗:`, logErr);
+    }
+  }
+  return errorId;
+}
+
+function interactionDetails(interaction) {
+  const kind = interaction.isChatInputCommand()
+    ? `コマンド: /${interaction.commandName}`
+    : interaction.isButton()
+      ? `ボタン: ${interaction.customId}`
+      : interaction.isModalSubmit()
+        ? `モーダル: ${interaction.customId}`
+        : `interaction type=${interaction.type}`;
+  return [
+    kind,
+    `ユーザー: <@${interaction.user.id}> (${interaction.user.tag} / ${interaction.user.id})`,
+    interaction.guildId ? `サーバーID: ${interaction.guildId}` : null,
+    interaction.channelId ? `チャンネル: <#${interaction.channelId}> (${interaction.channelId})` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function canManage(interaction) {
+  // 既存の管理コマンドは「管理者権限でも可」のまま。オーナーは権限がなくても実行できる。
+  if (isOwnerId(interaction.user.id)) return true;
+  if (interaction.memberPermissions && interaction.memberPermissions.has(PermissionFlagsBits.Administrator)) return true;
+  return Boolean(
+    interaction.member &&
+      interaction.member.permissions &&
+      interaction.member.permissions.has(PermissionFlagsBits.Administrator),
+  );
+}
+
+async function denyIfCannotManage(interaction) {
+  if (canManage(interaction)) return false;
+  await interaction.reply({
+    ephemeral: true,
+    content: 'このコマンドは管理者またはBotオーナーだけが実行できます。',
+  });
+  return true;
 }
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages],
 });
 
-const raid = createRaidProtection({ sendLog });
+const raid = createRaidProtection({ sendLog, reportError });
 
 // 嵐対策: 参加ラッシュ・新規アカウント検知
 client.on('guildMemberAdd', (member) => {
-  raid.handleMemberAdd(member).catch((err) => console.error('嵐対策（参加）エラー:', err));
+  raid.handleMemberAdd(member).catch((err) =>
+    reportError('嵐対策（メンバー参加）', err, {
+      guild: member.guild,
+      details: `参加ユーザー: <@${member.user.id}> (${member.user.tag} / ${member.user.id})`,
+    }),
+  );
 });
 
 // 嵐対策: 連投・メンション連打検知
 client.on('messageCreate', (message) => {
-  raid.handleMessage(message).catch((err) => console.error('嵐対策（スパム）エラー:', err));
+  raid.handleMessage(message).catch((err) =>
+    reportError('嵐対策（メッセージ／スパム検知）', err, {
+      guild: message.guild,
+      details:
+        `ユーザー: <@${message.author.id}> (${message.author.tag} / ${message.author.id})\n` +
+        `チャンネル: <#${message.channel.id}> (${message.channel.id})`,
+    }),
+  );
+});
+
+client.on('error', (err) => {
+  console.error('Discordクライアントエラー:', err);
+});
+client.on('shardError', (err, shardId) => {
+  console.error(`Discordシャードエラー (shard=${shardId}):`, err);
+});
+process.on('unhandledRejection', (err) => {
+  const guild = GUILD_ID ? client.guilds.cache.get(GUILD_ID) : null;
+  reportError('未処理のPromiseエラー', err, { guild }).catch((reportErr) =>
+    console.error('未処理エラーの報告に失敗:', reportErr),
+  );
 });
 
 client.once('ready', () => {
@@ -146,6 +304,7 @@ client.on('interactionCreate', async (interaction) => {
   try {
     // ---- /認証設定 ----
     if (interaction.isChatInputCommand() && interaction.commandName === '認証設定') {
+      if (await denyIfCannotManage(interaction)) return;
       const role = interaction.options.getRole('ロール');
       const logChannel = interaction.options.getChannel('ログチャンネル');
       const minDays = interaction.options.getInteger('作成日しきい値');
@@ -167,6 +326,7 @@ client.on('interactionCreate', async (interaction) => {
 
     // ---- /嵐対策設定 ----
     if (interaction.isChatInputCommand() && interaction.commandName === '嵐対策設定') {
+      if (await denyIfCannotManage(interaction)) return;
       const patch = {};
       const enabled = interaction.options.getBoolean('有効');
       const threshold = interaction.options.getInteger('参加人数しきい値');
@@ -203,8 +363,46 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
+    // ---- /オーナー確認（オーナー専用） ----
+    if (interaction.isChatInputCommand() && interaction.commandName === 'オーナー確認') {
+      if (!isOwnerId(interaction.user.id)) {
+        await interaction.reply({ ephemeral: true, content: 'このコマンドはBotオーナー専用です。' });
+        return;
+      }
+      const settings = getSettings(interaction.guildId);
+      let logNote = settings.logChannelId
+        ? `管理ログチャンネル: <#${settings.logChannelId}>`
+        : '管理ログチャンネル: 未設定（/認証設定 で設定してください）';
+      if (interaction.options.getBoolean('ログテスト')) {
+        const sent = await sendLog(
+          interaction.guild,
+          settings,
+          new EmbedBuilder()
+            .setTitle('🧪 管理ログテスト')
+            .setColor(0x5865f2)
+            .setDescription(`オーナー <@${interaction.user.id}> によるログ送信テストです。エラー時の詳細もこのチャンネルへ届きます。`)
+            .setTimestamp(),
+        );
+        logNote += sent
+          ? '\nログテスト: 送信できました。'
+          : '\nログテスト: 送信できませんでした。チャンネル設定とBotの閲覧・送信権限を確認してください（詳細はRender Logs）。';
+      }
+      await interaction.reply({
+        ephemeral: true,
+        content:
+          `✅ オーナーとして認識しています。\n` +
+          `・オーナーID: ${OWNER_ID}\n` +
+          `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定'}\n` +
+          `・${logNote}\n` +
+          `・嵐モード: ${isRaidActive(interaction.guildId) ? `発動中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}\n` +
+          '・オーナーは嵐対策・スパム対策・サブ垢チェックの対象外です。',
+      });
+      return;
+    }
+
     // ---- /認証パネル ----
     if (interaction.isChatInputCommand() && interaction.commandName === '認証パネル') {
+      if (await denyIfCannotManage(interaction)) return;
       const settings = getSettings(interaction.guildId);
       if (!settings.roleId) {
         await interaction.reply({ ephemeral: true, content: '先に /認証設定 で認証ロールを設定してください。' });
@@ -233,8 +431,8 @@ client.on('interactionCreate', async (interaction) => {
 
     // ---- ボタン: Web認証ページへのリンク提示 ----
     if (interaction.isButton() && interaction.customId === 'auth_start') {
-      // 嵐モード中は自動承認（認証ロール付与）を一時停止
-      if (isRaidActive(interaction.guildId)) {
+      // 嵐モード中は自動承認（認証ロール付与）を一時停止（オーナーは対象外）
+      if (!isOwnerId(interaction.user.id) && isRaidActive(interaction.guildId)) {
         await interaction.reply({
           ephemeral: true,
           content: `🚨 現在、嵐対策のため認証を一時停止しています。約${raidRemainingMinutes(interaction.guildId)}分後に再度お試しください。`,
@@ -293,8 +491,8 @@ client.on('interactionCreate', async (interaction) => {
 
       if (!settings.roleId) return fail('認証ロールが未設定です。管理者に /認証設定 を依頼してください');
 
-      // 嵐モード中は自動承認（認証ロール付与）を一時停止
-      if (isRaidActive(interaction.guildId)) {
+      // 嵐モード中は自動承認（認証ロール付与）を一時停止（オーナーは対象外）
+      if (!isOwnerId(interaction.user.id) && isRaidActive(interaction.guildId)) {
         return fail(`嵐対策のため認証を一時停止しています。約${raidRemainingMinutes(interaction.guildId)}分後に再度お試しください`);
       }
 
@@ -311,7 +509,8 @@ client.on('interactionCreate', async (interaction) => {
 
       // サブ垢対策: アカウント作成日チェック
       const ageDays = accountAgeDays(interaction.user.id);
-      if (ageDays < settings.minAccountAgeDays) {
+      // オーナーはサブ垢チェック（アカウント作成日）の対象外。
+      if (!isOwnerId(interaction.user.id) && ageDays < settings.minAccountAgeDays) {
         return fail(
           `アカウント作成から${settings.minAccountAgeDays}日以上たってから認証してください（作成日: ${accountCreatedAt(interaction.user.id).toLocaleDateString('ja-JP')}）`,
         );
@@ -325,8 +524,16 @@ client.on('interactionCreate', async (interaction) => {
       try {
         await member.roles.add(settings.roleId, 'Web認証完了');
       } catch (err) {
-        console.error('ロール付与エラー:', err);
-        return fail('ロールを付与できませんでした。Botのロール順位が認証ロールより上か、管理者に確認してください');
+        const errorId = await reportError('認証ロール付与', err, {
+          guild: interaction.guild,
+          settings,
+          details:
+            `${interactionDetails(interaction)}\n` +
+            `付与しようとしたロール: <@&${settings.roleId}> (${settings.roleId})`,
+        });
+        return fail(
+          `ロールを付与できませんでした。Botのロール順位が認証ロールより上か、管理者に確認してください（エラーID: ${errorId}）`,
+        );
       }
       usedNonces.add(payload.nonce);
 
@@ -346,14 +553,38 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
   } catch (err) {
-    console.error('interaction エラー:', err);
-    if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
-      await interaction.reply({ ephemeral: true, content: 'エラーが発生しました。管理者に連絡してください。' }).catch(() => {});
+    const errorId = await reportError('interaction処理', err, {
+      guild: interaction.guild || null,
+      settings: interaction.guildId ? getSettings(interaction.guildId) : null,
+      details: interactionDetails(interaction),
+    }).catch((reportErr) => {
+      console.error('interactionエラーの報告に失敗:', reportErr);
+      return null;
+    });
+    const content = `エラーが発生しました。管理者に連絡してください。${errorId ? `（エラーID: ${errorId}）` : ''}`;
+    if (interaction.isRepliable()) {
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({ ephemeral: true, content }).catch((replyErr) =>
+          console.error('エラー応答の送信に失敗:', replyErr),
+        );
+      } else {
+        await interaction.followUp({ ephemeral: true, content }).catch((replyErr) =>
+          console.error('エラー応答（followUp）の送信に失敗:', replyErr),
+        );
+      }
     }
   }
 });
 
-startHttpServer();
+startHttpServer({
+  onError: async (context, err) => {
+    let guild = null;
+    if (GUILD_ID) {
+      guild = client.guilds.cache.get(GUILD_ID) || (await client.guilds.fetch(GUILD_ID).catch(() => null));
+    }
+    return reportError(context, err, { guild });
+  },
+});
 registerCommands()
   .then(() => client.login(BOT_TOKEN))
   .catch((err) => {
