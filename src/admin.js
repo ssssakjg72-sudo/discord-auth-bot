@@ -3,8 +3,10 @@
 /**
  * サイト（Webページ）から /計 の追加稼働データを送るための管理ページ。
  * ログインはBotオーナー、またはBot参加サーバーの管理者（Administrator権限）。
- * /計 の追加・削除は従来どおりオーナー専用で、サーバー管理者は
- * 自分が管理者のサーバーへのBot経由メッセージ送信だけができる。
+ * /計 の追加・削除はオーナー専用。Bot経由メッセージ送信は、ログインした本人が
+ * 管理者／サーバーオーナーのサーバーにだけ送れる（他人のサーバーには送れない。
+ * Botオーナーでも、自分が管理者でないサーバーには送れない）。
+ * 送信前にスパム・大量メンション等の内容チェックと厳しめのレート制限を行う。
  *
  * - GET  /admin              : 管理ページ（スマホ向け日本語UI）
  * - POST /api/admin/login    : Discordアクセストークンをサーバー側で検証し、
@@ -27,6 +29,7 @@
 const crypto = require('crypto');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { getSettings, isOwnerId } = require('./settings');
+const { getMaintenance, setMaintenance, isStopped, maintenanceMessage } = require('./maintenance');
 const {
   KEI_TYPES,
   parseKeiEntry,
@@ -43,7 +46,8 @@ const SESSION_TTL_MS = 30 * 60 * 1000; // 30分
 const LOGIN_RATE_LIMIT = 10; // 10分あたりのログイン試行上限（IPごと）
 const loginAttempts = new Map();
 const sendAttempts = new Map(); // ユーザーごとの送信レート制限
-const SEND_RATE_LIMIT = 10; // 1分あたりの送信上限（ユーザーごと）
+const SEND_RATE_LIMIT = 3; // 1分あたりの送信上限（ユーザーごと）。BotのBANリスク回避のため厳しめ
+const recentSends = new Map(); // 同じ内容の連投防止: `${uid}:${guildId}` -> {hash, at}
 
 const EFFECT_NOTES = {
   ng_word: 'この言葉を含むメッセージは削除されます。',
@@ -215,7 +219,8 @@ async function adminGuildIds(client, userId) {
 }
 
 async function canManageGuild(client, guild, userId) {
-  if (isOwnerId(userId)) return true;
+  // Botオーナーでも例外なし。ログインした本人が管理者／サーバーオーナーの
+  // サーバーにだけ送信できる（他人のサーバーへの送信を防ぐ）。
   if (!guild) return false;
   if (guild.ownerId === String(userId)) return true;
   const member = guild.members.cache.get(String(userId))
@@ -225,11 +230,66 @@ async function canManageGuild(client, guild, userId) {
 }
 
 function sendRateLimited(userId) {
+  // 実際に送信できた分だけ数える（ブロックされた試行で枠を消費しない）
   const now = Date.now();
   const attempts = (sendAttempts.get(String(userId)) || []).filter((t) => t > now - 60 * 1000);
-  attempts.push(now);
   sendAttempts.set(String(userId), attempts);
-  return attempts.length > SEND_RATE_LIMIT;
+  return attempts.length >= SEND_RATE_LIMIT;
+}
+
+function recordSend(userId) {
+  const attempts = sendAttempts.get(String(userId)) || [];
+  attempts.push(Date.now());
+  sendAttempts.set(String(userId), attempts);
+}
+
+/**
+ * BotがBANされるリスクのある発言を通さないための送信前チェック。
+ * 問題があれば理由の配列、なければ空配列を返す。
+ */
+function checkMessageContent(text, settings) {
+  const reasons = [];
+  const content = String(text || '');
+  const lower = content.toLowerCase();
+
+  // 大量メンション・全体メンション
+  if (/@everyone|@here/.test(lower)) {
+    reasons.push('@everyone / @here は使えません（全体メンションはBotのBANリスクがあるため）');
+  }
+  const mentions = content.match(/<@!?\d+>|<@&\d+>/g) || [];
+  if (mentions.length > 5) reasons.push(`メンションが多すぎます（${mentions.length}件・上限5件）`);
+
+  // URL大量・招待リンク連投
+  const urls = content.match(/https?:\/\/[^\s<>()]+/gi) || [];
+  if (urls.length > 5) reasons.push(`URLが多すぎます（${urls.length}件・上限5件）`);
+  const invites = content.match(/(?:discord\.gg|discord(?:app)?\.com\/invite)\/[\w-]+/gi) || [];
+  if (invites.length >= 2) reasons.push('招待リンクの連投はできません（1件まで）');
+  const urlCounts = {};
+  for (const url of urls) urlCounts[url] = (urlCounts[url] || 0) + 1;
+  if (Object.values(urlCounts).some((count) => count >= 3)) {
+    reasons.push('同じURLの繰り返しはできません');
+  }
+
+  // 禁止ワード（/計 の禁止ワード＋詐欺系の定型句）
+  const ngWords = settings
+    ? getKeiEntries(settings).filter((entry) => entry.type === 'ng_word').map((entry) => entry.value)
+    : [];
+  const builtinNg = ['無料で稼げる', '簡単に稼げる', '副業で月', 'nitro無料', 'free nitro', 'steam gift', 'ギフトコード配布'];
+  const hitNg = [...ngWords, ...builtinNg].find((word) => word && lower.includes(String(word).toLowerCase()));
+  if (hitNg) reasons.push(`禁止ワード「${hitNg}」が含まれています`);
+
+  // スパム的な繰り返し
+  if (/(.)\1{29,}/.test(content)) reasons.push('同じ文字の繰り返しが多すぎます');
+  const lines = content.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+  const lineCounts = {};
+  for (const line of lines) lineCounts[line] = (lineCounts[line] || 0) + 1;
+  if (Object.values(lineCounts).some((count) => count >= 5)) {
+    reasons.push('同じ行の繰り返しが多すぎます');
+  }
+  const zeroWidth = (content.match(/[\u200b-\u200f\ufeff]/g) || []).length;
+  if (zeroWidth > 10) reasons.push('見えない文字が多すぎます');
+
+  return reasons;
 }
 
 function entryLabel(guild, entry) {
@@ -252,8 +312,14 @@ function statePayload(client, guildId, session = null) {
   const owner = session ? isOwnerId(session.uid) : true;
   const allowed = session && Array.isArray(session.guilds) ? new Set(session.guilds) : null;
   const guilds = guildList(client).filter((g) => owner || !allowed || allowed.has(g.id));
-  const guild = guildId && client && guilds.some((g) => g.id === guildId)
-    ? client.guilds.cache.get(guildId) : null;
+  // guildId未指定・不正な場合は先頭サーバーを既定選択にする。
+  // これをしないと初回表示でチャンネル/ロールが空になり、画面側も
+  // 未描画のselectへ値を入れようとして読み込みを繰り返してしまう。
+  const selectedGuildId = guildId && guilds.some((g) => g.id === guildId)
+    ? guildId
+    : (guilds[0] ? guilds[0].id : null);
+  const guild = selectedGuildId && client
+    ? client.guilds.cache.get(selectedGuildId) : null;
   const settings = guild ? getSettings(guild.id) : null;
   const entries = owner && settings ? getKeiEntries(settings) : [];
   const typeName = (value) => {
@@ -304,6 +370,11 @@ function statePayload(client, guildId, session = null) {
       label: entryLabel(guild, entry),
       addedAt: entry.addedAt || null,
     })),
+    // Bot経由メッセージを送れるサーバー（ログイン者本人が管理者のものだけ）
+    sendableGuildIds: session && Array.isArray(session.sendGuilds) ? session.sendGuilds : [],
+    maintenance: getMaintenance(),
+    // 選択肢が空のときに画面へ理由を出すための情報
+    botGuildCount: client && client.guilds ? client.guilds.cache.size : 0,
     counts: keiCounts(entries),
     total: entries.length,
   };
@@ -482,7 +553,10 @@ async function handleSendMessage(req, res, deps) {
   const session = requireSession(req, res);
   if (!session) return undefined;
   if (sendRateLimited(session.uid)) {
-    return sendAdminJson(res, 429, { ok: false, error: '送信が多すぎます。1分ほど待ってから再度お試しください' });
+    return sendAdminJson(res, 429, { ok: false, error: '送信が多すぎます（1分に3回まで）。1分ほど待ってから再度お試しください' });
+  }
+  if (isStopped('messageSend') && !isOwnerId(session.uid)) {
+    return sendAdminJson(res, 503, { ok: false, error: maintenanceMessage() });
   }
   const parsed = await readJsonBody(req);
   if (!parsed) return sendAdminJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
@@ -490,7 +564,10 @@ async function handleSendMessage(req, res, deps) {
   const guild = deps.client ? deps.client.guilds.cache.get(String(parsed.guildId || '')) : null;
   if (!guild) return sendAdminJson(res, 400, { ok: false, error: 'サーバーを選んでください（Botが参加しているサーバーのみ）' });
   if (!await canManageGuild(deps.client, guild, session.uid)) {
-    return sendAdminJson(res, 403, { ok: false, error: 'そのサーバーの管理者ではないため送信できません' });
+    return sendAdminJson(res, 403, {
+      ok: false,
+      error: 'あなたが管理者（Administrator）またはサーバーオーナーのサーバーにだけ送信できます。他人のサーバーには送れません。',
+    });
   }
 
   const channel = guild.channels.cache.get(String(parsed.channelId || ''))
@@ -517,6 +594,22 @@ async function handleSendMessage(req, res, deps) {
   if (content.length > 4000) return sendAdminJson(res, 400, { ok: false, error: '本文は4000文字以内にしてください' });
   if (title.length > 256) return sendAdminJson(res, 400, { ok: false, error: 'タイトルは256文字以内にしてください' });
   const allowMentions = parsed.allowMentions === true;
+
+  // 送信前チェック（BANリスクのある発言を通さない）
+  const contentReasons = checkMessageContent(`${title}\n${content}`, getSettings(guild.id));
+  if (contentReasons.length > 0) {
+    return sendAdminJson(res, 400, {
+      ok: false,
+      error: `送信できませんでした:\n・${contentReasons.join('\n・')}`,
+    });
+  }
+  // 同じ内容の連投防止（5分以内・同じサーバー）
+  const sendHash = crypto.createHash('sha256').update(`${title}\n${content}`).digest('hex');
+  const recentKey = `${session.uid}:${guild.id}`;
+  const recent = recentSends.get(recentKey);
+  if (recent && recent.hash === sendHash && Date.now() - recent.at < 5 * 60 * 1000) {
+    return sendAdminJson(res, 429, { ok: false, error: '同じ内容を続けて送ることはできません（5分以内は連投防止でブロックします）' });
+  }
 
   // 送信者表示: セッションの表示名・アイコン。古いセッションならDiscordから取得
   let senderName = session.name || null;
@@ -553,6 +646,8 @@ async function handleSendMessage(req, res, deps) {
       : { parse: [] },
   });
 
+  recentSends.set(recentKey, { hash: sendHash, at: Date.now() });
+  recordSend(session.uid);
   if (deps.sendLog) {
     await deps.sendLog(
       guild,
@@ -573,6 +668,47 @@ async function handleSendMessage(req, res, deps) {
     message: `✅ #${channel.name} に送信しました（送信者: ${senderName} と表示されます）`,
     messageId: sent.id,
     url: sent.url || null,
+  });
+}
+
+async function handleMaintenance(req, res, deps) {
+  if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
+  const session = requireSession(req, res);
+  if (!session) return undefined;
+  // Bot全体を止める操作なのでオーナー専用（サーバー管理者は状態表示のみ）
+  if (!isOwnerId(session.uid)) {
+    return sendAdminJson(res, 403, { ok: false, error: 'メンテナンスモードの切り替えはBotオーナー専用です' });
+  }
+  const parsed = await readJsonBody(req);
+  if (!parsed || typeof parsed.enabled !== 'boolean') {
+    return sendAdminJson(res, 400, { ok: false, error: 'ON/OFFを指定してください' });
+  }
+  const reason = String(parsed.reason || '').trim().slice(0, 500);
+  const maintenance = setMaintenance(parsed.enabled, reason, session.uid, parsed.stopped);
+  // 参加サーバー全部の管理ログへ通知（送信失敗しても切り替え自体は有効）
+  if (deps.client && deps.sendLog) {
+    for (const guild of deps.client.guilds.cache.values()) {
+      await deps.sendLog(
+        guild,
+        getSettings(guild.id),
+        new EmbedBuilder()
+          .setTitle(maintenance.enabled ? '🛠️ メンテナンスモード開始' : '✅ メンテナンスモード終了')
+          .setColor(maintenance.enabled ? 0xf0b232 : 0x57f287)
+          .setDescription(
+            `実行: <@${session.uid}>（管理ページ）\n`
+            + (maintenance.enabled
+              ? `停止中: ${maintenance.stoppedNames.join('、') || 'なし'}（認証と管理系は通常どおり）。${reason ? `\n理由: ${reason}` : ''}`
+              : '通常運転に戻りました。'))
+          .setTimestamp(),
+      ).catch((err) => console.error('メンテナンス通知のログ送信に失敗:', err));
+    }
+  }
+  return sendAdminJson(res, 200, {
+    ok: true,
+    maintenance,
+    message: maintenance.enabled
+      ? `🛠️ メンテナンスモードをONにしました。停止中: ${maintenance.stoppedNames.join('、') || 'なし'}（認証と管理系は通常どおり動きます）。${reason ? `\n理由: ${reason}` : ''}`
+      : '✅ メンテナンスモードをOFFにしました。通常運転に戻りました。',
   });
 }
 
@@ -601,7 +737,7 @@ function adminPageHtml() {
     #main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
     #main[hidden] { display:none !important; }
     #main .card { margin-bottom:0; }
-    #messageCard { grid-column:1 / -1; }
+    #messageCard, #maintenanceCard { grid-column:1 / -1; }
   }
   @media (max-width: 520px) {
     body { padding:12px; }
@@ -651,8 +787,9 @@ function adminPageHtml() {
         <div class="muted" id="who"></div></div>
         <button class="sub" id="logout">ログアウト</button>
       </div>
+      <p id="status" class="muted" role="status"></p>
       <label for="guild">サーバー</label>
-      <select id="guild"></select>
+      <select id="guild"><option value="">読み込み中…</option></select>
       <div class="alert" id="noGuild" hidden>
         Botがサーバーに入っていません。招待リンクから入れてください。<br>
         <a id="inviteLink" href="#" target="_blank" rel="noopener">Botをサーバーに招待する</a><br>
@@ -660,7 +797,7 @@ function adminPageHtml() {
       </div>
       <div id="keiForm">
       <label for="type">種類</label>
-      <select id="type"></select>
+      <select id="type"><option value="">読み込み中…</option></select>
       <p class="muted" id="effect"></p>
       <label for="value">値</label>
       <div id="valueArea"></div>
@@ -676,18 +813,39 @@ function adminPageHtml() {
       <p class="muted" id="total"></p>
       <div id="list"></div>
     </div>
+    <div class="card" id="maintenanceCard">
+      <h2>🛠️ メンテナンスモード</h2>
+      <p class="muted">「停止する」にチェックした機能だけ止まります。認証（パネル・コード照合・ロール付与）と管理系（/計・管理ページ・オーナー確認・認証設定）は常時稼働で止められません。</p>
+      <div id="maintenanceCategories"></div>
+      <label class="check"><input type="checkbox" checked disabled>
+        <span>認証・管理系（常時稼働・停止不可）</span></label>
+      <p id="maintenanceState" class="muted">状態を読み込み中…</p>
+      <div id="maintenanceForm" hidden>
+        <label for="maintenanceReason">理由（任意・実行者への案内に表示されます）</label>
+        <input type="text" id="maintenanceReason" maxlength="500" placeholder="例: 機能更新のため" autocomplete="off">
+        <p class="row">
+          <button id="maintenanceOn">メンテナンス開始</button>
+          <button id="maintenanceUpdate" class="sub">停止する機能を更新</button>
+          <button id="maintenanceOff" class="sub">メンテナンス終了（通常運転に戻す）</button>
+        </p>
+      </div>
+      <p class="muted" id="maintenanceNote" hidden>切り替えはBotオーナー専用です。状態の確認だけできます。</p>
+      <p id="msg4"></p>
+    </div>
     <div class="card" id="messageCard">
       <h2>📨 Botからメッセージ送信</h2>
-      <p class="muted">選んだサーバーのチャンネルへ、Bot名義のEmbedで送ります。送信した管理者の名前とアイコンが表示されます。</p>
+      <p class="muted">あなたが管理者（Administrator）またはサーバーオーナーのサーバーにだけ、Bot名義のEmbedで送れます（他人のサーバーには送れません）。送信した管理者の名前とアイコンが表示されます。大量メンション・招待リンク連投・URL大量・禁止ワード・繰り返しは送信前にブロックされます（1分に3回まで）。</p>
+      <div class="alert" id="notMyGuild" hidden>このサーバーではあなたは管理者ではないため、Botからメッセージを送れません。自分が管理者のサーバーを選んでください。</div>
       <label for="msgChannel">送信先チャンネル</label>
-      <select id="msgChannel"></select>
+      <select id="msgChannel"><option value="">読み込み中…</option></select>
+      <div class="alert" id="noChannel" hidden></div>
       <label for="msgTitle">タイトル（任意）</label>
       <input type="text" id="msgTitle" maxlength="256" placeholder="例: お知らせ" autocomplete="off">
       <label for="msgContent">メッセージ本文</label>
       <textarea id="msgContent" maxlength="4000" placeholder="送りたい内容を入力"></textarea>
       <p class="muted"><span id="msgCount">0</span> / 4000文字</p>
       <label class="check"><input type="checkbox" id="msgMentions">
-        <span>メンションを有効にする（@everyone なども通知されます。普段はOFFのままがおすすめ）</span></label>
+        <span>メンションを有効にする（上限5件。@everyone / @here は使えません。普段はOFFのままがおすすめ）</span></label>
       <p><button id="sendMsg">Botから送信する</button></p>
       <p id="msg3"></p>
     </div>
@@ -708,7 +866,12 @@ function adminPageHtml() {
     options = options || {};
     options.headers = Object.assign({ 'Content-Type': 'application/json', 'X-Admin-Request': '1' }, options.headers || {});
     return fetch(path, options).then(function (r) {
-      return r.json().then(function (data) { return { status: r.status, data: data }; });
+      return r.text().then(function (text) {
+        var data = null;
+        try { data = JSON.parse(text); } catch (e) { data = null; }
+        if (!data) data = { ok: false, error: 'サーバーから正しい応答がありませんでした（HTTP ' + r.status + '）。Botが起動中か確認して再読み込みしてください。' };
+        return { status: r.status, data: data };
+      });
     });
   }
   function esc(s) {
@@ -739,7 +902,8 @@ function adminPageHtml() {
     document.getElementById('loginCard').hidden = true;
     document.getElementById('main').hidden = false;
     if (username) document.getElementById('who').textContent = username + ' さん';
-    loadState();
+    if (state) render();
+    loadState(state && state.guildId ? state.guildId : '');
   }
 
   var params = new URLSearchParams(location.hash.slice(1));
@@ -764,7 +928,8 @@ function adminPageHtml() {
     // セッションが残っていればそのまま入る
     api('/api/admin/state').then(function (r) {
       if (r.data.ok) { state = r.data; enterMain(''); }
-    }).catch(function () {});
+      else if (r.status !== 401) show(msg, r.data.error || '状態を読み込めませんでした', false);
+    }).catch(function () { show(msg, '通信エラー。Botが起動中か確認して再読み込みしてください。', false); });
   }
 
   document.getElementById('logout').onclick = function () {
@@ -795,6 +960,12 @@ function adminPageHtml() {
         return '<option value="' + esc(c.id) + '">#' + esc(c.name) + '</option>';
       }).join('') + '</select>';
     } else {
+      if (type.kind === 'role' && state.guildId && !state.roles.length) {
+        document.getElementById('hint').textContent = 'このサーバーのロール一覧が取得できませんでした。IDを直接入力してください。' + (type.hint ? ' ' + type.hint : '');
+      }
+      if (type.kind === 'channel' && state.guildId && !state.channels.length) {
+        document.getElementById('hint').textContent = 'このサーバーでBotが見えるテキストチャンネルがありません。Botの「チャンネルを見る」権限を確認するか、IDを直接入力してください。';
+      }
       var ph = type.kind === 'response' ? 'おはよう=>おはよう！'
         : type.kind === 'word' ? '禁止したい言葉'
         : type.kind === 'user' ? 'ユーザーID（数字）'
@@ -815,6 +986,15 @@ function adminPageHtml() {
     var noGuild = document.getElementById('noGuild');
     var hasGuild = state.guilds.length > 0;
     noGuild.hidden = hasGuild;
+    if (!hasGuild) {
+      var reason = state.isOwner === false && state.botGuildCount > 0
+        ? 'Botはサーバーに入っていますが、あなたが管理者（Administrator）のサーバーが見つかりません。管理者権限のあるアカウントでログインし直してください。'
+        : 'Botがサーバーに入っていません。招待リンクから入れてください。';
+      noGuild.firstChild.textContent = reason;
+    }
+    document.getElementById('status').textContent = hasGuild
+      ? 'サーバー ' + state.guilds.length + '件 / チャンネル ' + state.channels.length + '件 / ロール ' + state.roles.length + '件を読み込みました。'
+      : '選択できるサーバーがありません。下の案内を確認してください。';
     if (!hasGuild && CLIENT_ID) {
       document.getElementById('inviteLink').href =
         'https://discord.com/oauth2/authorize?client_id=' + encodeURIComponent(CLIENT_ID)
@@ -839,13 +1019,38 @@ function adminPageHtml() {
             + esc(c.name) + (c.canSend ? '' : '（Bot送信権限なし）') + '</option>';
         }).join('')
       : '<option value="">（送信できるチャンネルがありません）</option>';
-    if (prevChannel) msgChannel.value = prevChannel;
-    document.getElementById('sendMsg').disabled = !hasGuild || !state.channels.some(function (c) { return c.canSend; });
+    if (prevChannel && state.channels.some(function (c) { return c.id === prevChannel && c.canSend; })) {
+      msgChannel.value = prevChannel;
+    } else {
+      var firstSendable = state.channels.find(function (c) { return c.canSend; });
+      if (firstSendable) msgChannel.value = firstSendable.id;
+    }
+    var canSendHere = hasGuild && (state.sendableGuildIds || []).includes(state.guildId);
+    document.getElementById('notMyGuild').hidden = canSendHere || !hasGuild;
+    document.getElementById('sendMsg').disabled = !canSendHere || !state.channels.some(function (c) { return c.canSend; });
+    var noChannel = document.getElementById('noChannel');
+    if (!hasGuild) {
+      noChannel.hidden = false;
+      noChannel.textContent = 'サーバーが選択できないため、送信先チャンネルも表示できません。まずBotをサーバーに入れてください。';
+    } else if (!state.channels.length) {
+      noChannel.hidden = false;
+      noChannel.textContent = 'このサーバーでBotが見えるテキストチャンネルがありません。チャンネル権限でBotのロールに「チャンネルを見る」を許可して、「更新」を押してください。';
+    } else if (!state.channels.some(function (c) { return c.canSend; })) {
+      noChannel.hidden = false;
+      noChannel.textContent = 'チャンネルは見えていますが、Botに送信権限がありません。Botのロールに「メッセージを送信」と「埋め込みリンク」を許可して、「更新」を押してください。';
+    } else {
+      noChannel.hidden = true;
+    }
+    renderMaintenance();
 
-    if (!typeSel.options.length) {
+    if (state.types.length) {
+      var prevType = typeSel.value;
       typeSel.innerHTML = state.types.map(function (t) {
         return '<option value="' + esc(t.value) + '">' + esc(t.name) + '</option>';
       }).join('');
+      if (prevType && state.types.some(function (t) { return t.value === prevType; })) typeSel.value = prevType;
+    } else {
+      typeSel.innerHTML = '<option value="">（種類を読み込めませんでした。再読み込みしてください）</option>';
     }
     renderValueArea();
 
@@ -865,26 +1070,105 @@ function adminPageHtml() {
     });
   }
 
-  function loadState() {
-    var guildId = guildSel.value || '';
-    api('/api/admin/state' + (guildId ? '?guildId=' + encodeURIComponent(guildId) : ''))
-      .then(function (r) {
-        if (!r.data.ok) { show(msg2, r.data.error || '読み込めませんでした', false); return; }
-        state = r.data;
-        // サーバー未選択なら先頭サーバーで読み直す
-        if (!state.guildId && state.guilds.length) {
-          guildSel.value = state.guilds[0].id;
-          loadState();
-          return;
-        }
-        render();
-      })
-      .catch(function () { show(msg2, '通信エラー', false); });
+  function renderMaintenance() {
+    var m = (state && state.maintenance) || { enabled: false, reason: '', stopped: {}, categories: [] };
+    var isOwner = !state || state.isOwner !== false;
+    var stoppedNames = (m.categories || []).filter(function (c) {
+      return m.stopped && m.stopped[c.value];
+    }).map(function (c) { return c.name; });
+    document.getElementById('maintenanceState').textContent = m.enabled
+      ? '🛠️ メンテナンス中です。停止中: ' + (stoppedNames.join('、') || 'なし')
+        + '（認証と管理系は通常どおり）。'
+        + (m.reason ? ' 理由: ' + m.reason : '')
+        + (m.updatedAt ? '（開始: ' + new Date(m.updatedAt).toLocaleString('ja-JP') + '）' : '')
+      : '✅ 通常運転中です。';
+    document.getElementById('maintenanceForm').hidden = !isOwner;
+    document.getElementById('maintenanceNote').hidden = isOwner;
+    document.getElementById('maintenanceOn').disabled = m.enabled;
+    document.getElementById('maintenanceUpdate').disabled = !m.enabled;
+    document.getElementById('maintenanceOff').disabled = !m.enabled;
+    if (m.enabled && m.reason) document.getElementById('maintenanceReason').value = m.reason;
+    var area = document.getElementById('maintenanceCategories');
+    area.innerHTML = (m.categories || []).map(function (c) {
+      var checked = m.stopped && m.stopped[c.value] ? ' checked' : '';
+      var disabled = isOwner ? '' : ' disabled';
+      return '<label class="check"><input type="checkbox" data-maint="' + esc(c.value) + '"'
+        + checked + disabled + '><span><strong>' + esc(c.name) + 'を停止する</strong>'
+        + (c.note ? '<br><span class="muted">' + esc(c.note) + '</span>' : '')
+        + '</span></label>';
+    }).join('');
   }
 
-  guildSel.onchange = loadState;
+  function maintenanceSelection() {
+    var stopped = {};
+    document.querySelectorAll('[data-maint]').forEach(function (el) {
+      stopped[el.getAttribute('data-maint')] = el.checked;
+    });
+    return stopped;
+  }
+
+  function setMaintenance(enabled) {
+    var msg4 = document.getElementById('msg4');
+    var stopped = maintenanceSelection();
+    var names = ((state && state.maintenance && state.maintenance.categories) || [])
+      .filter(function (c) { return stopped[c.value]; })
+      .map(function (c) { return c.name; });
+    if (enabled && state && state.maintenance && state.maintenance.enabled) {
+      if (!confirm('停止する機能を更新しますか？停止中: ' + (names.join('、') || 'なし'))) return;
+    } else if (enabled) {
+      if (!confirm('メンテナンスを開始しますか？停止する機能: ' + (names.join('、') || 'なし')
+        + '（認証と管理系は動き続けます）')) return;
+    } else if (!confirm('メンテナンスを終了して通常運転に戻しますか？')) return;
+    document.getElementById('maintenanceOn').disabled = true;
+    document.getElementById('maintenanceUpdate').disabled = true;
+    document.getElementById('maintenanceOff').disabled = true;
+    api('/api/admin/maintenance', {
+      method: 'POST',
+      body: JSON.stringify({
+        enabled: enabled,
+        reason: document.getElementById('maintenanceReason').value.trim(),
+        stopped: stopped,
+      }),
+    }).then(function (r) {
+      if (!r.data.ok) { show(msg4, r.data.error || '切り替えできませんでした', false); renderMaintenance(); return; }
+      if (state) state.maintenance = r.data.maintenance;
+      renderMaintenance();
+      show(msg4, r.data.message, true);
+    }).catch(function () { show(msg4, '通信エラー。切り替わったか分からないため、再読み込みして状態を確認してください。', false); });
+  }
+  document.getElementById('maintenanceOn').onclick = function () { setMaintenance(true); };
+  document.getElementById('maintenanceUpdate').onclick = function () { setMaintenance(true); };
+  document.getElementById('maintenanceOff').onclick = function () { setMaintenance(false); };
+
+  var loadSeq = 0;
+  function loadState(guildIdArg) {
+    // guildIdは引数で受け取る。未描画のselectのvalueに頼ると空のまま
+    // 読み込みを繰り返して一覧が出なくなるため。
+    var guildId = typeof guildIdArg === 'string' ? guildIdArg : (guildSel.value || '');
+    var seq = ++loadSeq;
+    document.getElementById('status').textContent = '読み込み中…';
+    api('/api/admin/state' + (guildId ? '?guildId=' + encodeURIComponent(guildId) : ''))
+      .then(function (r) {
+        if (seq !== loadSeq) return;
+        if (!r.data.ok) {
+          document.getElementById('status').textContent = '';
+          show(msg2, r.data.error || '読み込めませんでした。再読み込みしてください。', false);
+          if (r.status === 401) show(msg, r.data.error || 'ログインが必要です', false);
+          return;
+        }
+        state = r.data;
+        render();
+      })
+      .catch(function () {
+        if (seq !== loadSeq) return;
+        document.getElementById('status').textContent = '';
+        show(msg2, '通信エラー。Botが起動中か確認して、「更新」を押してください。', false);
+      });
+  }
+
+  guildSel.onchange = function () { loadState(guildSel.value); };
   typeSel.onchange = renderValueArea;
-  document.getElementById('reload').onclick = loadState;
+  document.getElementById('reload').onclick = function () { loadState(guildSel.value); };
 
   document.getElementById('add').onclick = function () {
     var valueEl = document.getElementById('value');
@@ -987,7 +1271,8 @@ async function handleAdminRoute(req, res, url, deps = {}) {
     if (url.pathname === '/api/admin/state' && req.method === 'GET') {
       const session = requireSession(req, res);
       if (!session) return true;
-      if (!isOwnerId(session.uid)) session.guilds = await adminGuildIds(deps.client, session.uid);
+      session.sendGuilds = await adminGuildIds(deps.client, session.uid);
+      if (!isOwnerId(session.uid)) session.guilds = session.sendGuilds;
       sendAdminJson(res, 200, statePayload(deps.client, url.searchParams.get('guildId'), session));
       return true;
     }
@@ -1001,6 +1286,10 @@ async function handleAdminRoute(req, res, url, deps = {}) {
     }
     if (url.pathname === '/api/admin/message' && req.method === 'POST') {
       await handleSendMessage(req, res, deps);
+      return true;
+    }
+    if (url.pathname === '/api/admin/maintenance' && req.method === 'POST') {
+      await handleMaintenance(req, res, deps);
       return true;
     }
     return false;
@@ -1026,4 +1315,4 @@ async function handleAdminRoute(req, res, url, deps = {}) {
   }
 }
 
-module.exports = { handleAdminRoute, adminPageHtml, issueSession, verifySession };
+module.exports = { handleAdminRoute, adminPageHtml, issueSession, verifySession, checkMessageContent };

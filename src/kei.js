@@ -24,6 +24,7 @@
 
 const { EmbedBuilder } = require('discord.js');
 const { getSettings, saveSettings, isOwnerId } = require('./settings');
+const { isStopped } = require('./maintenance');
 
 const KEI_TYPES = [
   { value: 'ng_word', name: '禁止ワード追加', kind: 'word', hint: '禁止したい言葉（例: 宣伝URL）' },
@@ -275,7 +276,7 @@ function createKeiRuntime({ sendLog, reportError }) {
       }
     }
 
-    if (content) {
+    if (content && !(isStopped('autoResponse') && !owner)) {
       const lower = content.toLowerCase();
       const hit = entriesOfType(settings, 'keyword_response').find((entry) =>
         lower.includes(String(entry.keyword || entry.value).toLowerCase()));

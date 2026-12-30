@@ -16,6 +16,7 @@ const {
 } = require('discord.js');
 const { getSettings, saveSettings } = require('./settings');
 const { accountCreatedAt } = require('./auth-code');
+const { isStopped } = require('./maintenance');
 
 const VOTE_EMOJIS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
 const XP_COOLDOWN_MS = 30 * 1000;
@@ -193,6 +194,7 @@ async function handleFeatureCommand(interaction, ctx) {
               '**オーナー専用**',
               '`/計` データを追加して稼働（一覧・合計表示）',
               '`/オーナー確認` オーナー判定・設定確認',
+              '`/メンテナンス` 機能カテゴリごとの一時停止（管理ページでも可）',
             ].join('\n'),
           )
           .setTimestamp(),
@@ -340,14 +342,17 @@ async function handleFeatureCommand(interaction, ctx) {
     const content = interaction.options.getString('内容');
     const channel = interaction.channel;
     const userId = interaction.user.id;
-    setTimeout(async () => {
+    const fire = async () => {
+      // 便利コマンド停止中は通知を1分ずつ延期する（消さない）
+      if (isStopped('features')) { setTimeout(fire, 60 * 1000); return; }
       const text = `⏰ <@${userId}> リマインダー: ${content}`;
       const sent = channel ? await channel.send(text).catch(() => null) : null;
       if (!sent) {
         const user = await interaction.client.users.fetch(userId).catch(() => null);
         if (user) await user.send(text).catch(() => null);
       }
-    }, minutes * 60 * 1000);
+    };
+    setTimeout(fire, minutes * 60 * 1000);
     await interaction.reply({
       ephemeral: true,
       content: `⏰ ${minutes}分後にこのチャンネルでお知らせします: ${content}\n※ Botが再起動すると消えます。`,
