@@ -1197,9 +1197,60 @@ function runtimeSelectionOf(script) {
   return null;
 }
 
+const TTS_STATUS_PREFIX = '[TTS_STATUS] ';
+
+/** 読み上げBotの状態通知行を拾う（ログには出さず、一覧の状態パネルへ） */
+function consumeTtsStatusLine(entry, line) {
+  if (!line.startsWith(TTS_STATUS_PREFIX)) return false;
+  try {
+    const data = JSON.parse(line.slice(TTS_STATUS_PREFIX.length));
+    if (!data || typeof data !== 'object') return true;
+    const str = (v, max) => String(v == null ? '' : v).slice(0, max || 120);
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+    entry.ttsStatus = {
+      version: str(data.version, 20),
+      state: ['speaking', 'waiting', 'ready'].includes(data.state) ? data.state : 'ready',
+      label: str(data.label, 60) || '✅ 起動中・待機中',
+      botName: str(data.botName, 80),
+      guildCount: num(data.guildCount) || 0,
+      connectedCount: num(data.connectedCount) || 0,
+      connected: (Array.isArray(data.connected) ? data.connected : []).slice(0, 10).map((item) => ({
+        guild: str(item && item.guild, 80),
+        voiceChannel: str(item && item.voiceChannel, 80),
+        textChannel: str(item && item.textChannel, 80),
+        queue: num(item && item.queue) || 0,
+        speaking: Boolean(item && item.speaking),
+        current: str(item && item.current, 80),
+      })),
+      queueTotal: num(data.queueTotal) || 0,
+      speakingCount: num(data.speakingCount) || 0,
+      engine: str(data.engine, 30),
+      latencyMs: num(data.latencyMs),
+      uptimeSec: num(data.uptimeSec),
+      slashGuilds: num(data.slashGuilds) || 0,
+      event: str(data.event, 40),
+      lastMessage: str(data.lastMessage, 200),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch { /* 壊れた通知行は無視（ログにも出さない） */ }
+  return true;
+}
+
+/** サンプル読み上げBotかどうか（旧版で作られたものも名前・環境変数で判定） */
+function isTtsBotScript(script) {
+  if (!script) return false;
+  if (script.ttsBot) return true;
+  const env = script.envVars || {};
+  return Boolean(env.DISCORD_TOKEN && env.TTS_ENGINE)
+    || /^読み上げBot/.test(String(script.name || ''));
+}
+
 function pushLog(entry, text) {
+  const lines = String(text).split(/\r?\n/)
+    .filter((line) => !consumeTtsStatusLine(entry, line));
+  if (!lines.length) return; // 状態通知だけなら最終ログ時刻は進めない
   entry.lastLogAt = Date.now();
-  for (const line of String(text).split(/\r?\n/)) {
+  for (const line of lines) {
     if (!line && entry.logs.length && entry.logs[entry.logs.length - 1] === '') continue;
     entry.logs.push(line.slice(0, 1000));
     entry.logChars += Math.min(line.length, 1000) + 1;
@@ -2140,6 +2191,10 @@ function publicScript(script) {
     updatedAt: script.updatedAt || null,
     // ピング確認: WebはHTTP応答時間、Botは稼働状態＋最終ログ時刻
     ping: run && run.ping ? run.ping : null,
+    // 読み上げBotの稼働状態（起動完了・接続・読み上げ中・キュー等）
+    isTtsBot: isTtsBotScript(script),
+    ttsStatus: run && run.ttsStatus ? run.ttsStatus : null,
+    ttsInstalling: installs.has(script.id),
     lastLogAt: run && run.lastLogAt ? new Date(run.lastLogAt).toISOString() : null,
     uptimeMs: run ? Date.now() - run.startedAt : null,
     needsRestart: Boolean(run && run.needsRestart),
@@ -2665,13 +2720,30 @@ async function createTtsBot(options) {
     (s) => s.envVars && s.envVars.DISCORD_TOKEN === format.token,
   ) || null;
   const existing = Boolean(script);
+  let codeUpdated = false;
   if (script) {
-    // 声の設定だけ更新して、既存の読み上げBotをそのまま使う
+    // 声の設定を更新し、コードも最新版（スラッシュコマンド・状態表示）へ
+    // 更新する。辞書等の設定ファイル（tts_settings.json）はそのまま残す。
     script.envVars = { ...(script.envVars || {}), ...envVars };
     if (!voicevoxUrl) delete script.envVars.VOICEVOX_URL;
     script.kind = 'bot';
     script.autoRestart = true;
     script.autoInstall = true;
+    script.ttsBot = true;
+    try {
+      const rootDir = projectRootPath(script);
+      fs.mkdirSync(rootDir, { recursive: true });
+      const mainPath = path.join(rootDir, 'main.py');
+      const current = fs.existsSync(mainPath) ? fs.readFileSync(mainPath, 'utf8') : '';
+      if (current !== TTS_BOT_MAIN) {
+        fs.writeFileSync(mainPath, TTS_BOT_MAIN);
+        fs.writeFileSync(path.join(rootDir, 'requirements.txt'), TTS_BOT_REQUIREMENTS);
+        script.entry = 'main.py';
+        script.entryType = 'python';
+        script.updatedAt = new Date().toISOString();
+        codeUpdated = true;
+      }
+    } catch { /* 更新に失敗しても既存コードで起動を試みる */ }
     try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
   } else {
     const created = uploadProject(
@@ -2692,6 +2764,10 @@ async function createTtsBot(options) {
       return { ok: false, error: created.error, inviteUrl, bot: verified };
     }
     script = findScript(created.script.id);
+    if (script) {
+      script.ttsBot = true;
+      try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+    }
   }
 
   const base = {
@@ -2704,6 +2780,8 @@ async function createTtsBot(options) {
       'Developer Portal → Bot → Privileged Gateway Intents で「Message Content Intent」をONにして保存',
       'Voice States は特権Intentではないので追加設定は不要です（コード側で有効化済み）',
       '招待リンクの権限（接続・発言・メッセージ送信など）はそのまま許可してください',
+      'スラッシュコマンド（/join等）には招待リンクの applications.commands が必要です。'
+        + '以前のリンクで入れたBotは、この招待リンクから入れ直してください',
     ],
   };
   if (opts.autoStart === false) {
@@ -2715,13 +2793,29 @@ async function createTtsBot(options) {
       message: `読み上げBot「${verified.username}」を作成しました`,
     };
   }
+  if (running.has(script.id) && codeUpdated) {
+    // 最新コードを反映するため再起動する
+    const restarted = await restartScript(script.id);
+    return {
+      ...base,
+      script: publicScript(script),
+      started: restarted.ok,
+      installing: installs.has(script.id),
+      warning: restarted.ok ? undefined : restarted.error,
+      message: restarted.ok
+        ? `読み上げBot「${verified.username}」を最新版（スラッシュコマンド・状態表示）に更新して再起動しました。`
+          + '一覧の状態パネルとDiscordの /status で動いているか確認できます'
+        : `読み上げBot「${verified.username}」を最新版に更新しましたが、再起動できませんでした: ${restarted.error}`,
+    };
+  }
   if (running.has(script.id)) {
     return {
       ...base,
       script: publicScript(script),
       started: true,
       installing: false,
-      message: `読み上げBot「${verified.username}」はすでに起動中です。招待リンクからサーバーに入れて、ボイスチャンネルで !join してください`,
+      message: `読み上げBot「${verified.username}」はすでに起動中です。招待リンクからサーバーに入れて、`
+        + 'ボイスチャンネルで /join してください（/status で状態確認）',
     };
   }
   // runScript は依存が未インストールなら自動インストール→完了後に自動起動する
@@ -2747,7 +2841,7 @@ async function createTtsBot(options) {
       ? `読み上げBot「${verified.username}」を作成しました。依存パッケージを自動インストール中です。`
         + '終わったら自動で起動します。招待リンクからサーバーに入れておいてください'
       : `読み上げBot「${verified.username}」を作成して起動しました。`
-        + '招待リンクからサーバーに入れて、ボイスチャンネルで !join してください',
+        + '招待リンクからサーバーに入れて、ボイスチャンネルで /join してください（/status で状態確認）',
   };
 }
 
@@ -3041,7 +3135,11 @@ async function pingScript(id) {
         lastLogAt: entry.lastLogAt ? new Date(entry.lastLogAt).toISOString() : null,
         restartCount: entry.restartCount || 0,
         message: alive
-          ? 'Botプロセス稼働中'
+          ? (entry.ttsStatus
+            ? `${entry.ttsStatus.label}（参加${entry.ttsStatus.guildCount}サーバー・接続${entry.ttsStatus.connectedCount}件・待ち${entry.ttsStatus.queueTotal}件）`
+            : (isTtsBotScript(script)
+              ? '⏳ 読み上げBot起動中… Discordログイン・コマンド登録待ち（ログで確認できます）'
+              : 'Botプロセス稼働中'))
           : (entry.restartTimer ? '自動再起動待ちです' : 'Botプロセスが見つかりません'),
       };
     } else if (!entry.child || !entry.port) {
@@ -3321,6 +3419,7 @@ async function spawnInto(script, entry) {
   entry.spawnedAt = Date.now();
   entry.needsRestart = false; // 起動時点で最新のファイルが反映される
   entry.ping = null;
+  entry.ttsStatus = null; // 読み上げBotは起動完了通知が来るまで「起動中」表示
   pushLog(entry, `[runner] ${entry.restartCount > 0 ? `再起動しました（${entry.restartCount}回目）` : '起動しました'}: ${script.name}`
     + `${isZip ? `（入口: ${script.entry}・${script.fileCount}ファイル）` : ''}`
     + `（${kind === 'bot' ? '🤖 Bot用・常駐' : '🌐 Webサイト用'}・自動停止まで最大${Math.round(limitMs / 60000)}分・${note}`
@@ -3441,6 +3540,7 @@ async function runScript(id) {
     logs: [], logChars: 0, outputBytes: 0,
     timer: null, restartTimer: null, restartCount: 0, stopReason: null,
     ping: null, pingInFlight: false, lastLogAt: null, needsRestart: false,
+    ttsStatus: null,
   };
   running.set(script.id, entry);
 

@@ -21,20 +21,25 @@ const TTS_BOT_REQUIREMENTS = [
   '',
 ].join('\n');
 
-const TTS_BOT_MAIN = String.raw`# 読み上げBot（サンプル）
+const TTS_BOT_MAIN = String.raw`# 読み上げBot（サンプル） v1.23.0
 # トークンは環境変数 DISCORD_TOKEN で渡します（コードに直書きしないでください）。
-# 使い方: ボイスチャンネルに入って !join → そのテキストチャンネルの
-# メッセージを自動で読み上げます。!help でコマンド一覧。
+# 使い方: ボイスチャンネルに入って /join → そのテキストチャンネルの
+# メッセージを自動で読み上げます。/help でコマンド一覧（!join等の旧コマンドも使えます）。
+# 稼働状態はBotのステータス表示と、/runner一覧の読み上げBotパネルで確認できます。
 import asyncio
 import io
 import json
 import os
 import re
 import shutil
+import time
 
 import aiohttp
 import discord
+from discord import app_commands
 from gtts import gTTS
+
+TTS_BOT_VERSION = "1.23.0"
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 VOICEVOX_URL = os.getenv("VOICEVOX_URL", "").strip().rstrip("/")
@@ -58,11 +63,16 @@ intents.guild_messages = True
 intents.message_content = True  # Developer PortalでMessage Content IntentをONに
 intents.voice_states = True
 client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
 
 queues = {}        # guild_id -> asyncio.Queue
 workers = {}       # guild_id -> asyncio.Task
 read_channels = {} # guild_id -> 読み上げるテキストチャンネルID
 leave_tasks = {}   # guild_id -> 誰もいなくなったときの自動退出タスク
+speaking = {}      # guild_id -> 今読み上げている文章（読み上げ中だけ）
+started_at = time.time()
+slash_synced_guilds = set()  # スラッシュコマンド登録済みサーバーID
+heartbeat_task = None
 
 
 def load_settings():
@@ -98,6 +108,119 @@ def get_settings(guild_id):
     if not isinstance(current.get("dictionary"), dict):
         current["dictionary"] = {}
     return current
+
+
+def apply_dictionary(text, settings):
+    dictionary = settings.get("dictionary") or {}
+    for word in sorted(dictionary, key=len, reverse=True):
+        if word:
+            text = text.replace(word, str(dictionary[word]))
+    return text
+
+
+def clean_plain_text(text, settings):
+    """スラッシュコマンド /say 用。メンション等も読みやすくする。"""
+    text = str(text or "")
+    text = re.sub(r"https?://\S+", "URL省略", text)
+    text = re.sub(r"<@!?\d+>", "メンション", text)
+    text = re.sub(r"<#\d+>", "チャンネル", text)
+    text = re.sub(r"<@&\d+>", "ロール", text)
+    text = re.sub(r"<a?:([A-Za-z0-9_]+):\d+>", r"\1", text)
+    fence = chr(96) * 3
+    text = re.sub(fence + ".*?" + fence, "コード省略", text, flags=re.S)
+    text = apply_dictionary(text, settings)
+    text = re.sub(r"[*_~>|#]", "", text).replace(chr(96), "")
+    text = re.sub(r"(.)\1{4,}", r"\1\1\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:MAX_TEXT]
+
+
+def status_snapshot():
+    connected = []
+    queue_total = 0
+    for guild in client.guilds:
+        voice = guild.voice_client
+        queue = queues.get(guild.id)
+        queued = queue.qsize() if queue else 0
+        queue_total += queued
+        if voice and voice.is_connected():
+            text_channel = guild.get_channel(read_channels.get(guild.id) or 0)
+            connected.append({
+                "guild": guild.name,
+                "voiceChannel": voice.channel.name if voice.channel else "",
+                "textChannel": text_channel.name if text_channel else "",
+                "queue": queued,
+                "speaking": bool(speaking.get(guild.id)),
+                "current": (speaking.get(guild.id) or "")[:60],
+            })
+    speaking_count = len([g for g in speaking if speaking.get(g)])
+    if speaking_count:
+        state, label = "speaking", "🔊 読み上げ中"
+    elif connected:
+        state, label = "waiting", "💤 待機中（接続中・読み上げ待ち）"
+    else:
+        state, label = "ready", "✅ 起動中・待機中（未接続）"
+    return {
+        "version": TTS_BOT_VERSION,
+        "state": state,
+        "label": label,
+        "botName": str(client.user) if client.user else "",
+        "guildCount": len(client.guilds),
+        "connected": connected,
+        "connectedCount": len(connected),
+        "queueTotal": queue_total,
+        "speakingCount": speaking_count,
+        "engine": "VOICEVOX" if DEFAULT_ENGINE == "voicevox" else "gTTS",
+        "latencyMs": round(client.latency * 1000) if client.latency == client.latency else None,
+        "uptimeSec": int(time.time() - started_at),
+        "slashGuilds": len(slash_synced_guilds),
+    }
+
+
+def emit_status(event, message=None):
+    """人間向けログ＋ /runner一覧用の状態通知（[TTS_STATUS]行は一覧側で拾う）。"""
+    if message:
+        print(message, flush=True)
+    try:
+        payload = status_snapshot()
+        payload["event"] = event
+        payload["lastMessage"] = message or ""
+        payload["updatedAt"] = time.time()
+        print("[TTS_STATUS] " + json.dumps(payload, ensure_ascii=False), flush=True)
+    except Exception:
+        pass
+
+
+async def refresh_presence():
+    """Discord上のBotステータスに、読み上げ中／待機中を表示する。"""
+    try:
+        snap = status_snapshot()
+        if snap["speakingCount"]:
+            activity = discord.Activity(
+                type=discord.ActivityType.listening,
+                name="読み上げ中 🔊 /status で確認",
+            )
+            status = discord.Status.online
+        elif snap["connectedCount"]:
+            activity = discord.Activity(
+                type=discord.ActivityType.listening,
+                name="待機中 💤 メッセージ待ち",
+            )
+            status = discord.Status.online
+        else:
+            activity = discord.Activity(
+                type=discord.ActivityType.listening,
+                name="/join で読み上げ開始",
+            )
+            status = discord.Status.idle
+        await client.change_presence(status=status, activity=activity)
+    except Exception:
+        pass
+
+
+async def announce_status(event, message=None):
+    emit_status(event, message)
+    await refresh_presence()
 
 
 def clean_text(message, settings):
@@ -173,6 +296,12 @@ async def worker(guild_id):
             voice = guild.voice_client if guild else None
             if not voice or not voice.is_connected():
                 continue
+            speaking[guild_id] = text
+            await announce_status(
+                "speaking",
+                "🔊 読み上げ開始: " + guild.name + "「" + text[:60] + "」"
+                + "（待ち " + str(queue.qsize()) + "件）",
+            )
             settings = get_settings(guild_id)
             audio, engine = await synth(text, settings)
             options = None
@@ -191,9 +320,15 @@ async def worker(guild_id):
             voice.play(source, after=after)
             await done.wait()
         except Exception as exc:
-            print("読み上げエラー:", exc)
+            emit_status("error", "⚠️ 読み上げエラー: " + str(exc))
         finally:
+            speaking.pop(guild_id, None)
             queue.task_done()
+            await announce_status(
+                "waiting",
+                "💤 読み上げ終了・待機中（待ち " + str(queue.qsize()) + "件）"
+                if queue.qsize() == 0 else None,
+            )
 
 
 def ensure_worker(guild_id):
@@ -202,15 +337,19 @@ def ensure_worker(guild_id):
         workers[guild_id] = asyncio.create_task(worker(guild_id))
 
 
-async def enqueue(message, text):
-    guild_id = message.guild.id
+async def enqueue_text(guild_id, text):
     queue = queues.setdefault(guild_id, asyncio.Queue())
     if queue.qsize() >= MAX_QUEUE:
-        print("読み上げキューがいっぱいです:", guild_id)
+        emit_status("queue-full", "⚠️ 読み上げの待ち行列がいっぱいです（" + str(MAX_QUEUE) + "件）")
         return False
     await queue.put(text)
     ensure_worker(guild_id)
+    emit_status("queued", None)
     return True
+
+
+async def enqueue(message, text):
+    return await enqueue_text(message.guild.id, text)
 
 
 def clear_queue(guild_id):
@@ -227,62 +366,131 @@ def clear_queue(guild_id):
 
 HELP_TEXT = (
     "🔊 読み上げBotの使い方\n"
-    "ボイスチャンネルに入って !join すると、そのテキストチャンネルを読み上げます\n"
-    "!join … 参加して読み上げ開始\n"
-    "!leave … 退出\n"
-    "!say 文章 … その文章だけ読み上げ\n"
-    "!skip … 今の読み上げを飛ばす\n"
-    "!stop … 読み上げと待ち行列を止める\n"
-    "!auto on / off … 自動読み上げのON/OFF\n"
-    "!voice … 今の声を表示\n"
-    "!voice gtts / voicevox … 声の種類を切り替え\n"
-    "!voice 番号 … VOICEVOXの話者IDを変更（例: !voice 3）\n"
-    "!voice list … VOICEVOXの話者一覧（VOICEVOX接続時）\n"
-    "!speed 1.2 … 読み上げ速度（0.5〜2.0）\n"
-    "!dict add 単語 読み方 … 辞書に追加（例: !dict add 草 わら）\n"
-    "!dict del 単語 … 辞書から削除\n"
-    "!dict list … 辞書を表示\n"
-    "!ping … 応答速度\n"
-    "!help … この説明"
+    "ボイスチャンネルに入って /join すると、そのテキストチャンネルを読み上げます\n"
+    "/join … 参加して読み上げ開始\n"
+    "/leave … 退出\n"
+    "/say 文章 … その文章だけ読み上げ\n"
+    "/skip … 今の読み上げを飛ばす\n"
+    "/stop … 読み上げと待ち行列を止める\n"
+    "/auto … 自動読み上げのON/OFF・確認\n"
+    "/voice … 今の声の表示・切替（gTTS/VOICEVOX・話者ID・一覧）\n"
+    "/speed … 読み上げ速度（0.5〜2.0）\n"
+    "/dict add 単語 読み方 … 辞書に追加（例: /dict add 草 わら）\n"
+    "/dict del 単語 … 辞書から削除\n"
+    "/dict list … 辞書を表示\n"
+    "/status … 動いているか・接続先・待ち行列を確認\n"
+    "/ping … 応答速度\n"
+    "/help … この説明\n"
+    "※ !join / !leave 等の旧コマンドもそのまま使えます"
 )
+
+
+def status_text(guild=None):
+    snap = status_snapshot()
+    lines = [
+        snap["label"],
+        "Bot: " + (snap["botName"] or "起動中…")
+        + " ／ 参加サーバー " + str(snap["guildCount"]) + "件"
+        + " ／ スラッシュコマンド登録 " + str(snap["slashGuilds"]) + "サーバー",
+        "声: " + snap["engine"]
+        + " ／ 応答 " + (str(snap["latencyMs"]) + "ms" if snap["latencyMs"] is not None else "確認中")
+        + " ／ 稼働 " + str(snap["uptimeSec"] // 60) + "分",
+    ]
+    if snap["connected"]:
+        for item in snap["connected"]:
+            lines.append(
+                "🎧 " + item["guild"] + " / 🔊" + (item["voiceChannel"] or "?")
+                + " / 💬" + (item["textChannel"] or "未設定")
+                + " / 待ち " + str(item["queue"]) + "件"
+                + (" / 読み上げ中「" + item["current"] + "」" if item["speaking"] else " / 待機中")
+            )
+    else:
+        lines.append("🎧 まだボイスチャンネルに接続していません。入って /join してください")
+    if guild is not None and guild.voice_client:
+        lines.append("このサーバーでは接続中です。自動読み上げは /auto で確認できます")
+    return "\n".join(lines)
+
+
+async def join_voice(guild, member, text_channel):
+    """(成功したか, 表示文) を返す。/join と !join 共通。"""
+    if not member or not getattr(member, "voice", None) or not member.voice.channel:
+        return False, "先にボイスチャンネルに入ってから /join してください"
+    if not shutil.which("ffmpeg"):
+        return False, "ffmpegが無いためボイス再生できません。サーバー環境にffmpegが必要です"
+    voice_channel = member.voice.channel
+    perms = voice_channel.permissions_for(guild.me)
+    if not perms.connect or not perms.speak:
+        return False, (
+            "ボイスチャンネルの「接続」「発言」権限がありません。"
+            "招待リンクから権限付きで入れ直すか、チャンネル権限を確認してください"
+        )
+    try:
+        if guild.voice_client:
+            await guild.voice_client.move_to(voice_channel)
+        else:
+            await voice_channel.connect()
+    except Exception as exc:
+        emit_status("error", "⚠️ ボイスチャンネルに入れませんでした: " + str(exc))
+        return False, "ボイスチャンネルに入れませんでした: " + str(exc)
+    read_channels[guild.id] = text_channel.id
+    settings = get_settings(guild.id)
+    settings["auto_read"] = True
+    save_settings()
+    ensure_worker(guild.id)
+    message = (
+        "🔊 読み上げを開始します（" + guild.name + " / 🔊" + voice_channel.name
+        + " / 💬" + text_channel.name + "）。/leave で退出、/status で状態確認できます"
+    )
+    await announce_status("joined", "🎧 接続しました: " + guild.name
+                          + " / 🔊" + voice_channel.name + " / 💬" + text_channel.name)
+    return True, message
+
+
+async def leave_voice(guild):
+    clear_queue(guild.id)
+    speaking.pop(guild.id, None)
+    was_connected = bool(guild.voice_client)
+    if guild.voice_client:
+        await guild.voice_client.disconnect()
+    read_channels.pop(guild.id, None)
+    await announce_status(
+        "left",
+        "👋 退出しました: " + guild.name if was_connected else None,
+    )
+    return "退出しました" if was_connected else "接続していません（/join で開始できます）"
 
 
 async def send_help(channel):
     await channel.send(HELP_TEXT)
 
 
-async def handle_voice_command(message, args, settings):
-    channel = message.channel
+async def voice_command_result(args, settings):
+    """表示文を返す。/voice と !voice 共通。"""
     if not args:
         engine = settings.get("engine", DEFAULT_ENGINE)
-        await channel.send(
+        return (
             "今の声: " + ("VOICEVOX（話者ID " + str(settings.get("speaker")) + "）"
                            if engine == "voicevox" else "gTTS（無料）")
             + " / 速度 " + str(settings.get("speed", 1.0))
-            + "\n変更: !voice gtts / !voice voicevox / !voice 番号 / !speed 1.2"
+            + "\n変更: /voice（種類・話者ID） / /speed 1.2"
         )
-        return
-    arg = args[0].lower()
+    arg = str(args[0]).lower()
     if arg in ("gtts", "google"):
         settings["engine"] = "gtts"
         save_settings()
-        await channel.send("声を gTTS（無料）に切り替えました")
-        return
+        return "声を gTTS（無料）に切り替えました"
     if arg in ("voicevox", "vv"):
         if not VOICEVOX_URL:
-            await channel.send(
+            return (
                 "VOICEVOX_URLが未設定です。/runnerの環境変数にVOICEVOXエンジンのURLを"
                 "設定して再起動するか、gTTSを使ってください"
             )
-            return
         settings["engine"] = "voicevox"
         save_settings()
-        await channel.send("声を VOICEVOX（話者ID " + str(settings.get("speaker")) + "）に切り替えました")
-        return
+        return "声を VOICEVOX（話者ID " + str(settings.get("speaker")) + "）に切り替えました"
     if arg in ("list", "一覧"):
         if not VOICEVOX_URL:
-            await channel.send("VOICEVOX_URL未設定のため話者一覧は取得できません（gTTS使用中）")
-            return
+            return "VOICEVOX_URL未設定のため話者一覧は取得できません（gTTS使用中）"
         try:
             timeout = aiohttp.ClientTimeout(total=15)
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -294,68 +502,335 @@ async def handle_voice_command(message, args, settings):
                 for style in (speaker.get("styles") or [])[:4]:
                     lines.append(str(style.get("id")) + ": " + str(speaker.get("name"))
                                  + "（" + str(style.get("name")) + "）")
-            await channel.send("VOICEVOX話者一覧（!voice 番号 で変更）\n" + "\n".join(lines[:40]))
+            return "VOICEVOX話者一覧（/voice で話者IDを指定）\n" + "\n".join(lines[:40])
         except Exception as exc:
-            await channel.send("話者一覧を取得できませんでした: " + str(exc))
-        return
+            return "話者一覧を取得できませんでした: " + str(exc)
     if arg.isdigit():
         if not VOICEVOX_URL:
-            await channel.send("話者IDの変更にはVOICEVOX_URLの設定が必要です（今はgTTS）")
-            return
+            return "話者IDの変更にはVOICEVOX_URLの設定が必要です（今はgTTS）"
         settings["engine"] = "voicevox"
         settings["speaker"] = int(arg)
         save_settings()
-        await channel.send("VOICEVOXの話者IDを " + arg + " に変更しました")
-        return
-    await channel.send("使い方: !voice / !voice gtts / !voice voicevox / !voice 番号 / !voice list")
+        return "VOICEVOXの話者IDを " + arg + " に変更しました"
+    return "使い方: /voice（表示） / 種類を選んで切替 / 話者IDを指定 / 一覧"
 
 
-async def handle_dict_command(message, args, settings):
-    channel = message.channel
+async def handle_voice_command(message, args, settings):
+    await message.channel.send(await voice_command_result(args, settings))
+
+
+def dict_command_result(args, settings):
+    """表示文を返す。/dict と !dict 共通。"""
     dictionary = settings.setdefault("dictionary", {})
     if not args or args[0] in ("list", "一覧"):
         if not dictionary:
-            await channel.send("辞書は空です。!dict add 単語 読み方 で追加できます")
-            return
+            return "辞書は空です。/dict add 単語 読み方 で追加できます"
         lines = [word + " → " + str(reading) for word, reading in list(dictionary.items())[:50]]
-        await channel.send("📖 読み上げ辞書\n" + "\n".join(lines))
-        return
+        return "📖 読み上げ辞書\n" + "\n".join(lines)
     action = args[0]
     if action in ("add", "追加") and len(args) >= 3:
         word = args[1]
         reading = " ".join(args[2:])
         dictionary[word] = reading
         save_settings()
-        await channel.send("辞書に追加しました: " + word + " → " + reading)
-        return
+        return "辞書に追加しました: " + word + " → " + reading
     if action in ("del", "delete", "削除") and len(args) >= 2:
         word = args[1]
         if word in dictionary:
             del dictionary[word]
             save_settings()
-            await channel.send("辞書から削除しました: " + word)
-        else:
-            await channel.send("その単語は辞書にありません: " + word)
+            return "辞書から削除しました: " + word
+        return "その単語は辞書にありません: " + word
+    return "使い方: /dict add 単語 読み方 / /dict del 単語 / /dict list"
+
+
+async def handle_dict_command(message, args, settings):
+    await message.channel.send(dict_command_result(args, settings))
+
+
+# ---------- スラッシュコマンド（/コマンド） ----------
+# サーバーごとに登録するので、招待直後・起動直後からすぐ使えます。
+# 招待リンクには applications.commands スコープが必要です（/runnerの招待リンク使用）。
+
+def guild_only(interaction):
+    return interaction.guild is not None
+
+
+async def reply(interaction, text, ephemeral=True):
+    if interaction.response.is_done():
+        await interaction.followup.send(text, ephemeral=ephemeral)
+    else:
+        await interaction.response.send_message(text, ephemeral=ephemeral)
+
+
+@tree.command(name="join", description="ボイスチャンネルに参加して読み上げを開始します")
+@app_commands.guild_only()
+async def slash_join(interaction: discord.Interaction):
+    await interaction.response.defer()
+    _ok, message = await join_voice(interaction.guild, interaction.user, interaction.channel)
+    await interaction.followup.send(message)
+
+
+@tree.command(name="leave", description="ボイスチャンネルから退出します")
+@app_commands.guild_only()
+async def slash_leave(interaction: discord.Interaction):
+    await interaction.response.defer()
+    await interaction.followup.send(await leave_voice(interaction.guild))
+
+
+@tree.command(name="say", description="指定した文章だけを読み上げます")
+@app_commands.describe(text="読み上げる文章")
+@app_commands.guild_only()
+async def slash_say(interaction: discord.Interaction, text: str):
+    if not interaction.guild.voice_client:
+        await reply(interaction, "先にボイスチャンネルで /join してください")
         return
-    await channel.send("使い方: !dict add 単語 読み方 / !dict del 単語 / !dict list")
+    cleaned = clean_plain_text(text, get_settings(interaction.guild.id))
+    if not cleaned:
+        await reply(interaction, "読み上げる文章がありません")
+        return
+    queued = await enqueue_text(interaction.guild.id, cleaned)
+    await reply(
+        interaction,
+        "🔊 読み上げます: 「" + cleaned[:60] + "」" if queued
+        else "待ち行列がいっぱいです。少し待ってください",
+    )
+
+
+@tree.command(name="skip", description="今の読み上げを飛ばします")
+@app_commands.guild_only()
+async def slash_skip(interaction: discord.Interaction):
+    voice = interaction.guild.voice_client
+    if voice and voice.is_playing():
+        voice.stop()
+        emit_status("skipped", "⏭️ 読み上げをスキップしました: " + interaction.guild.name)
+        await reply(interaction, "スキップしました")
+    else:
+        await reply(interaction, "今は読み上げていません（/status で確認できます）")
+
+
+@tree.command(name="stop", description="読み上げと待ち行列を止めます")
+@app_commands.guild_only()
+async def slash_stop(interaction: discord.Interaction):
+    clear_queue(interaction.guild.id)
+    voice = interaction.guild.voice_client
+    if voice and voice.is_playing():
+        voice.stop()
+    await announce_status("stopped-reading", "⏹️ 読み上げを止めました: " + interaction.guild.name)
+    await reply(interaction, "読み上げを止めました（接続はそのままです。/leave で退出）")
+
+
+@tree.command(name="auto", description="自動読み上げのON/OFF・確認をします")
+@app_commands.describe(mode="on / off / 確認")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="確認する", value="show"),
+    app_commands.Choice(name="ONにする", value="on"),
+    app_commands.Choice(name="OFFにする", value="off"),
+])
+@app_commands.guild_only()
+async def slash_auto(interaction: discord.Interaction, mode: app_commands.Choice[str] = None):
+    settings = get_settings(interaction.guild.id)
+    value = mode.value if mode else "show"
+    if value == "show":
+        await reply(interaction, "自動読み上げ: " + ("ON" if settings.get("auto_read") else "OFF")
+                    + "（/auto で変更できます）")
+        return
+    settings["auto_read"] = value == "on"
+    save_settings()
+    await reply(interaction, "自動読み上げを" + ("ON" if settings["auto_read"] else "OFF") + "にしました")
+
+
+dict_group = app_commands.Group(name="dict", description="読み上げ辞書を管理します")
+
+
+@dict_group.command(name="add", description="辞書に追加します（例: 草 → わら）")
+@app_commands.describe(word="単語", reading="読み方")
+@app_commands.guild_only()
+async def slash_dict_add(interaction: discord.Interaction, word: str, reading: str):
+    settings = get_settings(interaction.guild.id)
+    await reply(interaction, dict_command_result(["add", word, reading], settings))
+
+
+@dict_group.command(name="del", description="辞書から削除します")
+@app_commands.describe(word="削除する単語")
+@app_commands.guild_only()
+async def slash_dict_del(interaction: discord.Interaction, word: str):
+    settings = get_settings(interaction.guild.id)
+    await reply(interaction, dict_command_result(["del", word], settings))
+
+
+@dict_group.command(name="list", description="辞書を表示します")
+@app_commands.guild_only()
+async def slash_dict_list(interaction: discord.Interaction):
+    settings = get_settings(interaction.guild.id)
+    await reply(interaction, dict_command_result(["list"], settings))
+
+
+tree.add_command(dict_group)
+
+
+@tree.command(name="voice", description="今の声の表示・切替をします")
+@app_commands.describe(kind="声の種類・一覧", speaker="VOICEVOXの話者ID")
+@app_commands.choices(kind=[
+    app_commands.Choice(name="今の声を表示", value="show"),
+    app_commands.Choice(name="gTTS（無料）", value="gtts"),
+    app_commands.Choice(name="VOICEVOX", value="voicevox"),
+    app_commands.Choice(name="VOICEVOX話者一覧", value="list"),
+])
+@app_commands.guild_only()
+async def slash_voice(
+    interaction: discord.Interaction,
+    kind: app_commands.Choice[str] = None,
+    speaker: app_commands.Range[int, 0, 999] = None,
+):
+    await interaction.response.defer(ephemeral=True)
+    settings = get_settings(interaction.guild.id)
+    if speaker is not None:
+        text = await voice_command_result([str(speaker)], settings)
+    elif kind and kind.value != "show":
+        text = await voice_command_result([kind.value], settings)
+    else:
+        text = await voice_command_result([], settings)
+    await interaction.followup.send(text, ephemeral=True)
+
+
+@tree.command(name="speed", description="読み上げ速度の表示・変更をします（0.5〜2.0）")
+@app_commands.describe(value="速度（例: 1.2）")
+@app_commands.guild_only()
+async def slash_speed(
+    interaction: discord.Interaction,
+    value: app_commands.Range[float, 0.5, 2.0] = None,
+):
+    settings = get_settings(interaction.guild.id)
+    if value is None:
+        await reply(interaction, "今の速度: " + str(settings.get("speed", 1.0)) + "（/speed 1.2 で変更）")
+        return
+    settings["speed"] = float(value)
+    save_settings()
+    await reply(interaction, "読み上げ速度を " + str(float(value)) + " に変更しました")
+
+
+@tree.command(name="status", description="動いているか・接続先・待ち行列を確認します")
+@app_commands.guild_only()
+async def slash_status(interaction: discord.Interaction):
+    emit_status("status-check", None)
+    await reply(interaction, status_text(interaction.guild))
+
+
+@tree.command(name="ping", description="応答速度を確認します")
+@app_commands.guild_only()
+async def slash_ping(interaction: discord.Interaction):
+    await reply(interaction, "🏓 " + str(round(client.latency * 1000)) + "ms（"
+                + status_snapshot()["label"] + "）")
+
+
+@tree.command(name="help", description="使い方を表示します")
+@app_commands.guild_only()
+async def slash_help(interaction: discord.Interaction):
+    await reply(interaction, HELP_TEXT)
+
+
+@tree.error
+async def on_tree_error(interaction, error):
+    print("⚠️ スラッシュコマンドエラー:", error, flush=True)
+    try:
+        await reply(interaction, "エラーが発生しました。/status と /runnerのログを確認してください")
+    except Exception:
+        pass
+
+
+async def sync_slash_commands(guild):
+    """サーバー単位で登録（即時反映）。失敗しても !コマンドは使えます。"""
+    try:
+        tree.copy_global_to(guild=guild)
+        commands = await tree.sync(guild=guild)
+        slash_synced_guilds.add(guild.id)
+        emit_status(
+            "slash-synced",
+            "📡 スラッシュコマンド登録完了: " + guild.name + "（" + str(len(commands))
+            + "件・/join /status 等が使えます）",
+        )
+        return True
+    except discord.Forbidden:
+        emit_status(
+            "slash-forbidden",
+            "⚠️ スラッシュコマンドを登録できませんでした: " + guild.name
+            + "。/runnerの招待リンク（applications.commands付き）から入れ直してください"
+            + "（!join等の旧コマンドはそのまま使えます）",
+        )
+    except Exception as exc:
+        emit_status(
+            "slash-error",
+            "⚠️ スラッシュコマンド登録エラー: " + guild.name + "（" + str(exc)
+            + "）。!join等の旧コマンドは使えます",
+        )
+    return False
+
+
+async def heartbeat():
+    """30秒ごとに状態を /runner一覧へ送り、動いていることを分かりやすくする。"""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            emit_status("heartbeat", None)
+            await refresh_presence()
+        except Exception:
+            pass
 
 
 @client.event
 async def on_ready():
-    print("読み上げBot起動:", client.user, "（ID:", str(client.user.id) + "）")
-    print("参加サーバー:", len(client.guilds), "件")
-    print("TTS:", "VOICEVOX " + VOICEVOX_URL if DEFAULT_ENGINE == "voicevox" else "gTTS（無料）")
+    global heartbeat_task
+    guild_names = "、".join(guild.name for guild in client.guilds) or "なし（招待待ち）"
+    await announce_status(
+        "ready",
+        "✅ 起動完了: " + str(client.user) + "（ID: " + str(client.user.id) + "）"
+        + " ／ 参加サーバー " + str(len(client.guilds)) + "件: " + guild_names
+        + " ／ 声: " + ("VOICEVOX " + VOICEVOX_URL if DEFAULT_ENGINE == "voicevox" else "gTTS（無料）"),
+    )
     if not shutil.which("ffmpeg"):
-        print("警告: ffmpegが見つかりません。ボイス再生にはffmpegが必要です")
-    print("ボイスチャンネルに入って !join してください（!help でコマンド一覧）")
+        emit_status("error", "⚠️ ffmpegが見つかりません。ボイス再生にはffmpegが必要です")
+    for guild in list(client.guilds):
+        await sync_slash_commands(guild)
+    await announce_status(
+        "ready",
+        "✅ 準備OK・待機中です。ボイスチャンネルに入って /join してください"
+        "（/status で状態確認、/help でコマンド一覧）",
+    )
+    if heartbeat_task is None or heartbeat_task.done():
+        heartbeat_task = asyncio.create_task(heartbeat())
+
+
+@client.event
+async def on_guild_join(guild):
+    await announce_status("guild-join", "🎉 サーバーに参加しました: " + guild.name)
+    await sync_slash_commands(guild)
+    await announce_status("ready", "✅ 準備OK・待機中です（" + guild.name + " で /join できます）")
+
+
+@client.event
+async def on_guild_remove(guild):
+    slash_synced_guilds.discard(guild.id)
+    read_channels.pop(guild.id, None)
+    clear_queue(guild.id)
+    speaking.pop(guild.id, None)
+    await announce_status("guild-remove", "👋 サーバーから退出しました: " + guild.name)
 
 
 @client.event
 async def on_voice_state_update(member, before, after):
     guild = member.guild
-    if member.id == client.user.id and after.channel is None:
-        read_channels.pop(guild.id, None)
-        clear_queue(guild.id)
+    if member.id == client.user.id:
+        if after.channel is None:
+            read_channels.pop(guild.id, None)
+            clear_queue(guild.id)
+            speaking.pop(guild.id, None)
+            await announce_status("disconnected", "👋 ボイスから切断されました: " + guild.name)
+        else:
+            await announce_status(
+                "connected",
+                "🎧 ボイス接続中: " + guild.name + " / 🔊" + after.channel.name,
+            )
         return
     voice = guild.voice_client
     if not voice or not voice.channel:
@@ -378,8 +853,12 @@ async def on_voice_state_update(member, before, after):
                 if not still:
                     read_channels.pop(guild.id, None)
                     clear_queue(guild.id)
+                    speaking.pop(guild.id, None)
                     await current.disconnect()
-                    print("誰もいなくなったため退出しました:", guild.name)
+                    await announce_status(
+                        "left",
+                        "👋 誰もいなくなったため退出しました: " + guild.name,
+                    )
         except asyncio.CancelledError:
             pass
 
@@ -403,41 +882,17 @@ async def on_message(message):
         channel = message.channel
 
         if command in ("join", "参加", "tts"):
-            if not message.author.voice or not message.author.voice.channel:
-                await channel.send("先にボイスチャンネルに入ってから !join してください")
-                return
-            if not shutil.which("ffmpeg"):
-                await channel.send("ffmpegが無いためボイス再生できません。サーバー環境にffmpegが必要です")
-                return
-            voice_channel = message.author.voice.channel
-            perms = voice_channel.permissions_for(message.guild.me)
-            if not perms.connect or not perms.speak:
-                await channel.send(
-                    "ボイスチャンネルの「接続」「発言」権限がありません。"
-                    "招待リンクから権限付きで入れ直すか、チャンネル権限を確認してください"
-                )
-                return
-            try:
-                if message.guild.voice_client:
-                    await message.guild.voice_client.move_to(voice_channel)
-                else:
-                    await voice_channel.connect()
-            except Exception as exc:
-                await channel.send("ボイスチャンネルに入れませんでした: " + str(exc))
-                return
-            read_channels[message.guild.id] = channel.id
-            settings["auto_read"] = True
-            save_settings()
-            ensure_worker(message.guild.id)
-            await channel.send("🔊 読み上げを開始します（!leave で退出 / !help でコマンド一覧）")
+            _ok, text = await join_voice(message.guild, message.author, channel)
+            await channel.send(text)
             return
 
         if command in ("leave", "退出", "bye"):
-            clear_queue(message.guild.id)
-            if message.guild.voice_client:
-                await message.guild.voice_client.disconnect()
-            read_channels.pop(message.guild.id, None)
-            await channel.send("退出しました")
+            await channel.send(await leave_voice(message.guild))
+            return
+
+        if command in ("status", "状態"):
+            emit_status("status-check", None)
+            await channel.send(status_text(message.guild))
             return
 
         if command in ("help", "ヘルプ"):
@@ -445,7 +900,7 @@ async def on_message(message):
             return
 
         if command == "ping":
-            await channel.send("🏓 " + str(round(client.latency * 1000)) + "ms")
+            await channel.send("🏓 " + str(round(client.latency * 1000)) + "ms（" + status_snapshot()["label"] + "）")
             return
 
         if command in ("skip", "スキップ"):
@@ -454,7 +909,7 @@ async def on_message(message):
                 voice.stop()
                 await channel.send("スキップしました")
             else:
-                await channel.send("今は読み上げていません")
+                await channel.send("今は読み上げていません（/status で確認できます）")
             return
 
         if command in ("stop", "停止"):
@@ -462,12 +917,13 @@ async def on_message(message):
             voice = message.guild.voice_client
             if voice and voice.is_playing():
                 voice.stop()
-            await channel.send("読み上げを止めました")
+            await announce_status("stopped-reading", "⏹️ 読み上げを止めました: " + message.guild.name)
+            await channel.send("読み上げを止めました（接続はそのままです。/leave で退出）")
             return
 
         if command in ("say", "読んで"):
             if not message.guild.voice_client:
-                await channel.send("先にボイスチャンネルで !join してください")
+                await channel.send("先にボイスチャンネルで /join してください")
                 return
             text = clean_text(message, settings)
             # "!say " の分を取り除く
@@ -516,7 +972,7 @@ async def on_message(message):
 
         return  # 知らないコマンドは読み上げない
 
-    # 自動読み上げ（!joinしたテキストチャンネルのみ）
+    # 自動読み上げ（/joinしたテキストチャンネルのみ）
     if not settings.get("auto_read", True):
         return
     if read_channels.get(message.guild.id) != message.channel.id:
@@ -528,22 +984,23 @@ async def on_message(message):
         await enqueue(message, text)
 
 
+print("⏳ 読み上げBotを起動しています… Discordへログイン中です", flush=True)
 if not TOKEN:
     raise SystemExit("DISCORD_TOKEN が未設定です。/runner の環境変数入力欄で設定してください")
 
 try:
     client.run(TOKEN)
 except discord.LoginFailure:
-    print("ログイン失敗: トークンが間違っているか、リセット済みです。")
+    print("❌ ログイン失敗: トークンが間違っているか、リセット済みです。")
     print("Developer Portal → Bot → Reset Token で新しいトークンをコピーして、")
     print("/runner の環境変数 DISCORD_TOKEN を更新してください（Client Secretではありません）。")
     raise SystemExit(1)
 except discord.PrivilegedIntentsRequired:
-    print("Intent不足: Developer Portal → Bot → Privileged Gateway Intents で")
+    print("❌ Intent不足: Developer Portal → Bot → Privileged Gateway Intents で")
     print("「Message Content Intent」をONにして保存し、再起動してください。")
     raise SystemExit(1)
 except discord.HTTPException as exc:
-    print("Discord接続エラー:", exc)
+    print("❌ Discord接続エラー:", exc)
     raise SystemExit(1)
 `;
 
@@ -609,7 +1066,7 @@ function buildTtsInviteUrl(botId) {
   return 'https://discord.com/oauth2/authorize?client_id='
     + encodeURIComponent(String(botId))
     + '&permissions=' + TTS_BOT_PERMISSIONS
-    + '&integration_type=0&scope=bot';
+    + '&integration_type=0&scope=bot+applications.commands';
 }
 
 /**

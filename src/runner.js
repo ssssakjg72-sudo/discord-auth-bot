@@ -55,6 +55,9 @@ function buildRunnerPageHtml() {
   .badge{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:700;color:#fff;background:#64709e;vertical-align:middle}
   .badge.on{background:linear-gradient(135deg,#248046,#2ecc71)} .badge.public{background:linear-gradient(135deg,#b25e09,#f0b232)}
   .badge.delete{background:#da373c}.badge.edit{background:#b58900}.badge.bot{background:var(--accent)}
+  .tts{margin-top:8px;border:1.5px solid var(--border);border-radius:14px;padding:10px 12px;background:color-mix(in srgb,var(--accent2) 10%,transparent);font-size:14px;line-height:1.7}
+  .tts.speaking{border-color:var(--ok)} .tts.waiting{border-color:var(--accent2)} .tts.starting{border-color:var(--warn)}
+  .tts .head{font-weight:800;font-size:15px} .tts .sub{color:var(--muted);font-size:13px}
   .ok{color:var(--ok)} .err{color:var(--err)}
   #msg,#msg2,#msg3,#msg4,#msg5,#sampleMsg{white-space:pre-wrap;font-size:14px;line-height:1.6}
   .statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:12px 0}
@@ -183,10 +186,10 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       </select>
       <label for="sampleVoicevox">VOICEVOX_URL（VOICEVOXを使う場合のみ。空ならgTTS）</label>
       <input type="text" id="sampleVoicevox" placeholder="例: https://your-voicevox.example.com" autocomplete="off">
-      <label for="sampleSpeaker">VOICEVOX話者ID（任意。Discordで !voice 番号 でも変更できます）</label>
+      <label for="sampleSpeaker">VOICEVOX話者ID（任意。Discordで /voice でも変更できます）</label>
       <input type="text" id="sampleSpeaker" inputmode="numeric" placeholder="例: 1" autocomplete="off">
       <p class="muted">音声再生には <strong>ffmpeg</strong> が必要です（一覧の前提ツールに有無が表示されます）。<strong>VOICEVOX</strong> はエンジンが外部サーバーで別途動いている必要があります（このサーバー内では起動しません）。空なら無料TTSの <strong>gTTS</strong> で読み上げます。<br>
-      Discordでの使い方: ボイスチャンネルに入って <strong>!join</strong>（参加）／<strong>!leave</strong>（退出）／<strong>!help</strong>（コマンド一覧）。自動読み上げ・辞書（!dict add 草 わら）・声の切替（!voice）・速度（!speed）も使えます。</p>
+      Discordでの使い方: ボイスチャンネルに入って <strong>/join</strong>（参加）／<strong>/leave</strong>（退出）／<strong>/status</strong>（動いているか確認）／<strong>/help</strong>（コマンド一覧）。自動読み上げ・辞書（/dict add 草 わら）・声の切替（/voice）・速度（/speed）も使えます（!join等の旧コマンドも可）。<br>動いているかは、下の一覧の読み上げBotパネル（⏳起動中→✅待機中→🔊読み上げ中）と、Discord上のBotステータス表示でも分かります。同じトークンで再度押すと最新版に更新して再起動します（コードを編集していた場合は上書きされます）。</p>
       <p><button id="sampleTts" type="button">🔊 トークンで作成して起動</button></p>
       <p id="sampleMsg"></p>
       <div id="sampleResult"></div>
@@ -568,12 +571,51 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       }
       return html;
     }
+    function ttsHtml(s) {
+      if (!s.isTtsBot) return '';
+      if (s.deps && s.deps.installing) {
+        return '<div class="tts starting"><div class="head">📦 インストール中…</div>'
+          + '<div class="sub">終わったら自動で起動します。インストールログで進み具合を見られます</div></div>';
+      }
+      if (!s.running) {
+        return '<div class="tts"><div class="head">⏹️ 読み上げBotは停止中です</div>'
+          + '<div class="sub">「起動」を押すと、ここに起動完了・接続先・読み上げ中かどうかが出ます</div></div>';
+      }
+      var t = s.ttsStatus;
+      if (!t) {
+        return '<div class="tts starting"><div class="head">⏳ 読み上げBot起動中…</div>'
+          + '<div class="sub">Discordへログインしてスラッシュコマンドを登録しています。'
+          + '少し待つと「✅ 起動中・待機中」に変わります（変わらない場合はログを確認）</div></div>';
+      }
+      var ago = t.updatedAt ? Math.max(0, Math.round((Date.now() - Date.parse(t.updatedAt)) / 1000)) : null;
+      var html = '<div class="tts ' + esc(t.state || '') + '"><div class="head">' + esc(t.label || '起動中')
+        + (t.botName ? ' ／ ' + esc(t.botName) : '') + '</div>'
+        + '<div class="sub">参加 ' + (t.guildCount || 0) + 'サーバー ／ 接続 ' + (t.connectedCount || 0)
+        + '件 ／ 待ち行列 ' + (t.queueTotal || 0) + '件 ／ 声 ' + esc(t.engine || '')
+        + (t.latencyMs != null ? ' ／ 応答 ' + t.latencyMs + 'ms' : '')
+        + ' ／ スラッシュ登録 ' + (t.slashGuilds || 0) + 'サーバー'
+        + (ago != null ? ' ／ 状態更新 ' + ago + '秒前' : '') + '</div>';
+      (t.connected || []).forEach(function (c) {
+        html += '<div class="sub">🎧 ' + esc(c.guild) + ' / 🔊' + esc(c.voiceChannel || '?')
+          + ' / 💬' + esc(c.textChannel || '未設定') + ' / 待ち ' + (c.queue || 0) + '件'
+          + (c.speaking ? ' / 🔊読み上げ中「' + esc(c.current || '') + '」' : ' / 💤待機中') + '</div>';
+      });
+      if (!t.connectedCount) {
+        html += '<div class="sub">まだボイスチャンネルに未接続です。Discordで入って <strong>/join</strong> してください（/status でも確認できます）</div>';
+      }
+      if (t.lastMessage) html += '<div class="sub">最新: ' + esc(t.lastMessage) + '</div>';
+      return html + '</div>';
+    }
     function entryHtml(s) {
       var badge = s.restarting
         ? '<span class="badge" style="background:#b58900">再起動待ち</span>'
-        : s.running
-          ? '<span class="badge on">起動中</span>'
-          : '<span class="badge">停止中</span>';
+        : s.isTtsBot && s.running && s.ttsStatus
+          ? '<span class="badge on">' + esc(s.ttsStatus.label || '起動中') + '</span>'
+          : s.isTtsBot && s.running
+            ? '<span class="badge" style="background:#b58900">⏳ 起動中…</span>'
+            : s.running
+              ? '<span class="badge on">起動中</span>'
+              : '<span class="badge">停止中</span>';
       var typeLabel = s.typeLabel || s.type;
       var isBot = s.kind === 'bot';
       var publicBadge = isBot
@@ -604,7 +646,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       return '<div class="entry"><div class="meta"><strong>' + esc(s.name) + '</strong> ' + badge
         + ' <span class="badge">' + esc(typeLabel) + '</span>' + publicBadge + runtimeBadge
         + (s.needsRestart ? ' <span class="badge" style="background:#b58900">更新済み・再起動で反映</span>' : '')
-        + '<div class="type">' + esc(sub) + '</div>' + pingHtml(s) + depsHtml(s) + urls + '</div>'
+        + '<div class="type">' + esc(sub) + '</div>' + ttsHtml(s) + pingHtml(s) + depsHtml(s) + urls + '</div>'
         + (s.running
           ? '<button class="danger" data-stop="' + esc(s.id) + '">停止</button>'
           : '<button class="start" data-run="' + esc(s.id) + '">起動</button>')
@@ -1119,9 +1161,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           + '（接続・発言・メッセージ送信などの権限付きリンクです）。<br>'
           + '<a href="' + esc(invite) + '" target="_blank" rel="noopener">' + esc(invite) + '</a><br>'
           + '<a class="btn" href="' + esc(invite) + '" target="_blank" rel="noopener" style="margin-top:10px">サーバーに招待する</a>'
-          + '<p class="muted" style="margin:10px 0 0">招待できたら、ボイスチャンネルに入ってテキストチャンネルで <strong>!join</strong> と送ってください。'
-          + 'そのチャンネルのメッセージを自動で読み上げます（!help でコマンド一覧）。'
-          + '読み上げない場合は、Developer Portal → Bot で <strong>Message Content Intent</strong> がONか確認してください。</p>'
+          + '<p class="muted" style="margin:10px 0 0">招待できたら、ボイスチャンネルに入ってテキストチャンネルで <strong>/join</strong> と送ってください。'
+          + 'そのチャンネルのメッセージを自動で読み上げます（/status で状態確認、/help でコマンド一覧）。'
+          + '/join が出ない場合は、この招待リンク（applications.commands付き）から入れ直してください。読み上げない場合は、Developer Portal → Bot で <strong>Message Content Intent</strong> がONか確認してください。</p>'
           + '</div>';
       }
     }).catch(function () {
