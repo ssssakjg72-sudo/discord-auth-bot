@@ -102,25 +102,90 @@ function envDefaults() {
   };
 }
 
-function getSettings(guildId) {
+// 環境変数の既定値は起動時に一度だけ解決する（メッセージ毎の再計算を避ける）。
+// keiEntries / levels / messageHistory はサーバーごとに差し替えるため、
+// 既定オブジェクト自体は共有せず、生成時に新しい空コレクションを付ける。
+const ENV_DEFAULTS = envDefaults();
+const settingsCache = new Map(); // guildId -> マージ済み設定（saveSettingsで更新）
+
+function buildSettings(guildId) {
   // ownerId は環境変数（または既定値）だけで決め、サーバーごとの保存設定では上書きできないようにする。
-  const settings = { ...envDefaults(), ...(store[guildId] || {}), ownerId: OWNER_ID };
+  const settings = {
+    ...ENV_DEFAULTS,
+    keiEntries: [],
+    levels: {},
+    messageHistory: [],
+    ...(store[guildId] || {}),
+    ownerId: OWNER_ID,
+  };
   if (!Array.isArray(settings.keiEntries)) settings.keiEntries = [];
   if (!settings.levels || typeof settings.levels !== 'object' || Array.isArray(settings.levels)) settings.levels = {};
   if (!Array.isArray(settings.messageHistory)) settings.messageHistory = [];
-  settings.messageHistory = settings.messageHistory.slice(-50);
+  if (settings.messageHistory.length > 50) {
+    settings.messageHistory = settings.messageHistory.slice(-50);
+  }
   return settings;
 }
 
-function saveSettings(guildId, patch) {
-  store[guildId] = { ...(store[guildId] || {}), ...patch };
+function getSettings(guildId) {
+  let settings = settingsCache.get(guildId);
+  if (!settings) {
+    settings = buildSettings(guildId);
+    settingsCache.set(guildId, settings);
+  }
+  return settings;
+}
+
+// 保存は短時間にまとめる（レベルXPや削除ログ等で連続保存されても
+// 同期書き込みでイベント処理を止めない）。書き込みは一時ファイル経由で
+// 原子的に置き換え、途中で落ちても壊れたJSONを残さない。
+let saveTimer = null;
+let savePending = false;
+let dirReady = false;
+
+function writeStoreSync() {
+  savePending = false;
   try {
-    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2));
+    if (!dirReady) {
+      fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+      dirReady = true;
+    }
+    const tmp = `${DATA_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store));
+    fs.renameSync(tmp, DATA_FILE);
   } catch (err) {
     console.warn('設定ファイルの保存に失敗しました（環境変数の既定値で動作します）:', err.message);
   }
-  return getSettings(guildId);
 }
 
-module.exports = { getSettings, saveSettings, OWNER_ID, DEFAULT_OWNER_ID, isOwnerId };
+function scheduleSave() {
+  savePending = true;
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    if (savePending) writeStoreSync();
+  }, 250);
+  if (saveTimer.unref) saveTimer.unref();
+}
+
+/** 未保存分を今すぐ書き出す（終了時・テスト用） */
+function flushSettings() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (savePending) writeStoreSync();
+}
+
+process.once('beforeExit', flushSettings);
+
+function saveSettings(guildId, patch) {
+  store[guildId] = { ...(store[guildId] || {}), ...patch };
+  settingsCache.set(guildId, buildSettings(guildId));
+  scheduleSave();
+  return settingsCache.get(guildId);
+}
+
+module.exports = {
+  getSettings, saveSettings, flushSettings, OWNER_ID, DEFAULT_OWNER_ID, isOwnerId,
+};

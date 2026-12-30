@@ -45,14 +45,46 @@ try {
   // 保存ファイルがなければ0から
 }
 
-function save() {
+// 認証・エラーが連続しても同期書き込みで処理を止めないよう、
+// 短時間にまとめて一時ファイル経由で原子的に保存する。
+let saveTimer = null;
+let savePending = false;
+let dirReady = false;
+
+function writeSync() {
+  savePending = false;
   try {
-    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(counters, null, 2));
+    if (!dirReady) {
+      fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+      dirReady = true;
+    }
+    const tmp = `${DATA_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(counters));
+    fs.renameSync(tmp, DATA_FILE);
   } catch (err) {
     console.warn('稼働統計の保存に失敗しました（メモリ上では有効です）:', err.message);
   }
 }
+
+function save() {
+  savePending = true;
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    if (savePending) writeSync();
+  }, 500);
+  if (saveTimer.unref) saveTimer.unref();
+}
+
+function flushStats() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (savePending) writeSync();
+}
+
+process.once('beforeExit', flushStats);
 
 /** Discordログイン完了（ready）時に呼ぶ */
 function markReady() {
@@ -88,10 +120,15 @@ function recordError(context, errorId) {
 
 function countSince(ms) {
   const from = Date.now() - ms;
-  return counters.recentErrors.filter((e) => {
-    const at = Date.parse(e.at);
-    return Number.isFinite(at) && at >= from;
-  }).length;
+  let count = 0;
+  // 時系列順に積まれているので、新しい方から見て範囲外で打ち切る
+  for (let i = counters.recentErrors.length - 1; i >= 0; i -= 1) {
+    const at = Date.parse(counters.recentErrors[i].at);
+    if (!Number.isFinite(at)) continue;
+    if (at < from) break;
+    count += 1;
+  }
+  return count;
 }
 
 /** 管理ページ表示用のスナップショット */
@@ -119,4 +156,5 @@ module.exports = {
   recordAuthFailure,
   recordError,
   getStats,
+  flushStats,
 };

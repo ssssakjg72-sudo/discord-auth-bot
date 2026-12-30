@@ -122,6 +122,14 @@ const BOT_MAX_RUNTIME_MS = envInt('SCRIPT_BOT_MAX_RUNTIME_MINUTES', 24 * 60, 1, 
 const BOT_MAX_RESTARTS = envInt('SCRIPT_BOT_MAX_RESTARTS', 10, 0, 100);
 const MEMORY_MB = envInt('SCRIPT_MEMORY_MB', 128, 32, 2048);
 const PYTHON_MEMORY_MB = 512; // Pythonは仮想メモリを多く使うため緩め
+// 同時実行全体のメモリ予算（Render無料枠512MBでもBot本体を圧迫しないよう、
+// 起動数が増えるほど1件あたりの上限を自動で絞る）
+const TOTAL_MEMORY_MB = envInt('SCRIPT_TOTAL_MEMORY_MB', 384, 64, 8192);
+
+function memoryMbForNext() {
+  const active = [...running.values()].filter((e) => e.child).length;
+  return Math.max(48, Math.min(MEMORY_MB, Math.floor(TOTAL_MEMORY_MB / (active + 1))));
+}
 const MAX_LOG_LINES = 300;
 const MAX_LOG_CHARS = 64 * 1024;
 const MAX_OUTPUT_BYTES = 5 * 1024 * 1024; // 出力しすぎたら停止
@@ -806,15 +814,50 @@ function loadMeta() {
   return [];
 }
 
-function saveMeta(scripts) {
+let saveMetaTimer = null;
+let saveMetaPending = false;
+
+function writeMetaSync() {
+  saveMetaPending = false;
   ensureDirs();
-  fs.writeFileSync(META_FILE, JSON.stringify({ scripts }, null, 2));
+  const tmp = `${META_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ scripts }));
+  fs.renameSync(tmp, META_FILE);
 }
+
+/**
+ * メタ保存は短時間にまとめる（起動・停止・ログ保存の連続で
+ * 同期書き込みを繰り返さない）。scriptsはモジュール内の最新状態を書く。
+ */
+function saveMeta() {
+  saveMetaPending = true;
+  if (saveMetaTimer) return;
+  saveMetaTimer = setTimeout(() => {
+    saveMetaTimer = null;
+    if (!saveMetaPending) return;
+    try { writeMetaSync(); } catch { /* 保存失敗は無視（次回に再試行） */ }
+  }, 300);
+  if (saveMetaTimer.unref) saveMetaTimer.unref();
+}
+
+function flushMeta() {
+  if (saveMetaTimer) {
+    clearTimeout(saveMetaTimer);
+    saveMetaTimer = null;
+  }
+  if (saveMetaPending) {
+    try { writeMetaSync(); } catch { /* 無視 */ }
+  }
+}
+
+process.once('beforeExit', flushMeta);
 
 let scripts = loadMeta(); // [{id, name, type, ext, size, uploadedAt, public, lastLogs, lastExit}]
 const running = new Map(); // id -> {child|null, port, static, startedAt, logs, ...}
 const installs = new Map(); // id -> 依存インストール実行中 {child, logs, autoStart, ...}
 const publicHits = new Map(); // `${ip}:${id}` -> [timestamps]
+// プロキシ先（127.0.0.1の子アプリ）への接続を使い回して高速化する
+const proxyAgent = new http.Agent({ keepAlive: true, maxSockets: 32, timeout: 60000 });
 
 function scriptPath(script) {
   return path.join(FILES_DIR, `${script.id}${script.ext || '.js'}`);
@@ -887,10 +930,38 @@ function pushLog(entry, text) {
     entry.logs.push(line.slice(0, 1000));
     entry.logChars += Math.min(line.length, 1000) + 1;
   }
-  while (entry.logs.length > MAX_LOG_LINES || entry.logChars > MAX_LOG_CHARS) {
-    const removed = entry.logs.shift();
-    entry.logChars -= (removed ? removed.length : 0) + 1;
+  // shift()を繰り返さず、超過分をまとめて落とす
+  if (entry.logs.length > MAX_LOG_LINES || entry.logChars > MAX_LOG_CHARS) {
+    let drop = Math.max(0, entry.logs.length - MAX_LOG_LINES);
+    while (drop < entry.logs.length
+      && entry.logChars - entry.logs.slice(0, drop).reduce((n, l) => n + l.length + 1, 0) > MAX_LOG_CHARS) {
+      drop += 1;
+    }
+    if (drop > 0) {
+      const removed = entry.logs.splice(0, drop);
+      entry.logChars -= removed.reduce((n, l) => n + l.length + 1, 0);
+      if (entry.logChars < 0) entry.logChars = 0;
+    }
   }
+}
+
+/** 子プロセスの出力チャンク用。途中で切れた行は次チャンクと繋げる */
+function pushLogChunk(entry, chunk) {
+  const text = (entry.logBuffer || '') + chunk.toString('utf8');
+  const lastBreak = Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r'));
+  if (lastBreak === -1) {
+    // 改行なしで長く続く出力はメモリを圧迫しないよう区切って出す
+    if (text.length > 4000) {
+      entry.logBuffer = '';
+      pushLog(entry, text);
+    } else {
+      entry.logBuffer = text;
+      entry.lastLogAt = Date.now();
+    }
+    return;
+  }
+  entry.logBuffer = text.slice(lastBreak + 1);
+  pushLog(entry, text.slice(0, lastBreak));
 }
 
 // ---------- 依存パッケージ（npm / pip）と前提ツール ----------
@@ -1045,10 +1116,12 @@ function pythonToolFor(pyRuntime) {
 }
 
 /** 読み上げBot等で要る ffmpeg / ffprobe の有無（前提ツール表示用） */
+let mediaToolsCache = null;
 function mediaToolsInfo() {
+  if (mediaToolsCache) return mediaToolsCache;
   const ffmpeg = probeTool('ffmpeg', findInPath('ffmpeg'), ['-version']);
   const ffprobe = probeTool('ffprobe', findInPath('ffprobe'), ['-version']);
-  return {
+  mediaToolsCache = {
     ffmpeg: { available: ffmpeg.available, version: ffmpeg.version },
     ffprobe: { available: ffprobe.available, version: ffprobe.version },
     message: ffmpeg.available
@@ -1056,6 +1129,7 @@ function mediaToolsInfo() {
       : 'この環境にはffmpegが見つかりません。Discordのボイス再生（読み上げBot等）にはffmpegが必要です。'
         + 'RenderのNode環境には通常ffmpegが入っていますが、無い場合は環境にffmpegを入れてください',
   };
+  return mediaToolsCache;
 }
 
 function readTextIfExists(filePath, maxBytes = 256 * 1024) {
@@ -1208,8 +1282,50 @@ function parsePipDeps(rootDir, script) {
   };
 }
 
+const depsInfoCache = new Map(); // scriptId -> {signature, info}
+
+function depsSignature(script) {
+  if (!script || script.type !== 'zip') return 'non-zip';
+  const rootDir = projectRootPath(script);
+  const parts = [
+    script.nodeVersion || 'auto',
+    script.pythonVersion || 'auto',
+    script.autoInstall !== false ? 'auto' : 'manual',
+    JSON.stringify(script.depsState || {}),
+    JSON.stringify(script.lastInstall || null),
+    String((script.lastInstallLogs || []).length),
+  ];
+  for (const name of ['package.json', 'requirements.txt', 'pyproject.toml']) {
+    try {
+      const stat = fs.statSync(path.join(rootDir, name));
+      parts.push(`${name}:${stat.mtimeMs}:${stat.size}`);
+    } catch {
+      parts.push(`${name}:none`);
+    }
+  }
+  parts.push(fs.existsSync(path.join(rootDir, 'node_modules')) ? 'nm:1' : 'nm:0');
+  parts.push(fs.existsSync(path.join(rootDir, '.venv', 'bin', 'python')) ? 'venv:1' : 'venv:0');
+  return parts.join('|');
+}
+
 /** 依存パッケージの状態（画面表示・起動前チェック用） */
 function depsInfo(script) {
+  // 一覧の自動更新（5秒ごと）でマニフェストを読み直さないよう、
+  // ファイルの更新時刻等が変わるまで結果を使い回す。
+  // インストール中はログが動くのでキャッシュしない。
+  if (script && script.type === 'zip' && !installs.has(script.id)) {
+    const signature = depsSignature(script);
+    const cached = depsInfoCache.get(script.id);
+    if (cached && cached.signature === signature) return cached.info;
+    const info = depsInfoUncached(script);
+    if (depsInfoCache.size > 200) depsInfoCache.clear();
+    depsInfoCache.set(script.id, { signature, info });
+    return info;
+  }
+  return depsInfoUncached(script);
+}
+
+function depsInfoUncached(script) {
   const empty = {
     present: false, needsInstall: false, error: null, warnings: [],
     npm: null, pip: null, installing: null,
@@ -2472,7 +2588,8 @@ async function spawnInto(script, entry) {
     if (!resolved.runtime) return { error: resolved.error };
     const node = resolved.runtime;
     command = node.bin;
-    args = [`--max-old-space-size=${MEMORY_MB}`];
+    const memoryMb = memoryMbForNext();
+    args = [`--max-old-space-size=${memoryMb}`, '--max-semi-space-size=4'];
     if (effectiveType === 'typescript') {
       const entryExt = path.extname(entryPath).toLowerCase();
       const stripFlag = tsFlag(entryExt, node.version);
@@ -2506,7 +2623,7 @@ async function spawnInto(script, entry) {
       // discord.js等を解決できるよう、アプリのnode_modulesを参照先に入れる
       NODE_PATH: APP_NODE_MODULES,
     };
-    note = `${node.label}${effectiveType === 'typescript' ? '・TypeScript' : ''}・メモリ上限${MEMORY_MB}MB${flag ? '・権限モデル有効' : '・⚠️このNodeでは権限モデルが使えません'}`;
+    note = `${node.label}${effectiveType === 'typescript' ? '・TypeScript' : ''}・メモリ上限${memoryMb}MB${flag ? '・権限モデル有効' : '・⚠️このNodeでは権限モデルが使えません'}`;
   }
 
   let child;
@@ -2538,7 +2655,7 @@ async function spawnInto(script, entry) {
 
   const onData = (chunk) => {
     entry.outputBytes += chunk.length;
-    pushLog(entry, chunk.toString('utf8'));
+    pushLogChunk(entry, chunk);
     if (entry.outputBytes > MAX_OUTPUT_BYTES && !entry.stopReason) {
       entry.stopReason = 'ログ出力が多すぎるため自動停止しました';
       pushLog(entry, `[runner] ${entry.stopReason}`);
@@ -2552,6 +2669,10 @@ async function spawnInto(script, entry) {
     pushLog(entry, `[runner] 起動エラー: ${err.message}`);
   });
   child.on('exit', (code, signal) => {
+    if (entry.logBuffer) {
+      pushLog(entry, entry.logBuffer);
+      entry.logBuffer = '';
+    }
     entry.child = null;
     // Bot用・自動再起動ONで、予期しない終了（手動停止・上限停止以外）なら再起動する
     const ranMs = Date.now() - (entry.spawnedAt || entry.startedAt);
@@ -2833,7 +2954,11 @@ function publicRateLimited(req, id) {
   const hits = (publicHits.get(key) || []).filter((t) => now - t < 60000);
   hits.push(now);
   publicHits.set(key, hits);
-  if (publicHits.size > 5000) publicHits.clear();
+  if (publicHits.size > 5000) {
+    for (const [k, list] of publicHits) {
+      if (!list.length || now - list[list.length - 1] >= 60000) publicHits.delete(k);
+    }
+  }
   return hits.length > PUBLIC_RATE_LIMIT;
 }
 
@@ -2919,17 +3044,24 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
       }
       filePath = scriptPath(script);
     }
-    let data;
+    let stat;
     try {
-      data = fs.readFileSync(filePath);
+      stat = fs.statSync(filePath);
+      if (!stat.isFile()) throw new Error('not a file');
     } catch {
       sendAppHtml(res, 500, '読み込めませんでした', 'ファイルが見つかりません。');
       return true;
     }
     const ext = path.extname(filePath).toLowerCase();
+    // ETagで再検証させ、変わっていなければ304（本文なし）で返す。
+    // ファイル全体をメモリに読まずストリーム配信する。
+    const etag = `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
     const headers = {
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-store',
+      'Content-Length': stat.size,
+      ETag: etag,
+      'Last-Modified': stat.mtime.toUTCString(),
+      'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'Access-Control-Allow-Origin': '*',
@@ -2939,8 +3071,19 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
       headers['Content-Security-Policy'] =
         'sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads';
     }
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return true;
+    }
     res.writeHead(200, headers);
-    res.end(req.method === 'HEAD' ? undefined : data);
+    if (req.method === 'HEAD') {
+      res.end();
+      return true;
+    }
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
     return true;
   }
 
@@ -2976,6 +3119,7 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
     method: req.method,
     headers,
     timeout: 60000,
+    agent: proxyAgent,
   }, (upRes) => {
     const resHeaders = { ...upRes.headers };
     delete resHeaders.connection;
@@ -3029,7 +3173,11 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
       req.destroy();
       return;
     }
-    upstream.write(chunk);
+    // 上流が詰まったら読み取りを止めてメモリに溜めない
+    if (!upstream.write(chunk)) {
+      req.pause();
+      upstream.once('drain', () => req.resume());
+    }
   });
   req.on('end', () => upstream.end());
   req.on('error', () => upstream.destroy());

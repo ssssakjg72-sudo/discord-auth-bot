@@ -111,6 +111,11 @@ async function handleMessageForLevel(message) {
   const now = Date.now();
   if (now - (xpCooldowns.get(key) || 0) < XP_COOLDOWN_MS) return;
   xpCooldowns.set(key, now);
+  if (xpCooldowns.size > 5000) {
+    for (const [k, at] of xpCooldowns) {
+      if (now - at >= XP_COOLDOWN_MS) xpCooldowns.delete(k);
+    }
+  }
 
   const settings = getSettings(message.guild.id);
   const levels = { ...(settings.levels || {}) };
@@ -133,7 +138,8 @@ async function handleMessageForLevel(message) {
 async function handleMemberAddWelcome(member) {
   const settings = getSettings(member.guild.id);
   if (!settings.welcomeEnabled || !settings.welcomeChannelId) return;
-  const channel = await member.guild.channels.fetch(settings.welcomeChannelId).catch(() => null);
+  const channel = member.guild.channels.cache.get(settings.welcomeChannelId)
+    || await member.guild.channels.fetch(settings.welcomeChannelId).catch(() => null);
   if (!channel || !channel.isTextBased()) return;
   const template =
     settings.welcomeMessage || 'ようこそ {user} さん！ **{server}** へ 🎉（メンバー {count} 人目）';
@@ -309,19 +315,23 @@ async function handleFeatureCommand(interaction, ctx) {
     const count = interaction.options.getInteger('当選人数') || 1;
     const role = interaction.options.getRole('対象ロール');
     await interaction.deferReply();
-    const members = await interaction.guild.members.fetch();
+    // 全メンバーがキャッシュ済みならAPI呼び出しを省く
+    const members = interaction.guild.members.cache.size >= (interaction.guild.memberCount || 0)
+      ? interaction.guild.members.cache
+      : await interaction.guild.members.fetch();
     let pool = [...members.values()].filter((m) => !m.user.bot);
     if (role) pool = pool.filter((m) => m.roles.cache.has(role.id));
     if (pool.length === 0) {
       await interaction.editReply('抽選対象のメンバーがいません。');
       return true;
     }
-    // Fisher-Yates シャッフル
-    for (let i = pool.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
+    // 当選人数分だけ部分シャッフル（全員分を混ぜない）
+    const winnerCount = Math.min(count, pool.length);
+    for (let i = 0; i < winnerCount; i += 1) {
+      const j = i + Math.floor(Math.random() * (pool.length - i));
       [pool[i], pool[j]] = [pool[j], pool[i]];
     }
-    const winners = pool.slice(0, Math.min(count, pool.length));
+    const winners = pool.slice(0, winnerCount);
     await interaction.editReply({
       embeds: [
         new EmbedBuilder()

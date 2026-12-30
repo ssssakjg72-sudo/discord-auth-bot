@@ -49,6 +49,7 @@
  */
 
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { getSettings, isOwnerId } = require('./settings');
 const { getMaintenance, setMaintenance, isStopped, maintenanceMessage } = require('./maintenance');
@@ -156,12 +157,65 @@ function currentSession(req) {
 // ---------- 共通ヘルパー ----------
 
 function sendAdminJson(res, status, obj, extraHeaders = {}) {
+  const body = JSON.stringify(obj);
+  const accept = String((res.req && res.req.headers['accept-encoding']) || '');
+  // ログ付き一覧など大きな応答はgzipで転送量を減らす
+  if (body.length > 4096 && /\bgzip\b/.test(accept)) {
+    const gz = zlib.gzipSync(body, { level: 6 });
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Encoding': 'gzip',
+      'Content-Length': gz.length,
+      Vary: 'Accept-Encoding',
+      ...extraHeaders,
+    });
+    res.end(gz);
+    return;
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body),
     ...extraHeaders,
   });
-  res.end(JSON.stringify(obj));
+  res.end(body);
+}
+
+// ページHTMLはCLIENT_ID以外変わらないので、生成結果・gzip・ETagを使い回す
+const pageCache = new Map();
+function sendPageHtml(req, res, html) {
+  let cached = pageCache.get(html);
+  if (!cached) {
+    if (pageCache.size > 4) pageCache.clear();
+    cached = {
+      etag: `W/"${crypto.createHash('sha256').update(html).digest('hex').slice(0, 32)}"`,
+      gz: zlib.gzipSync(html, { level: 6 }),
+    };
+    pageCache.set(html, cached);
+  }
+  const headers = {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    ETag: cached.etag,
+    Vary: 'Accept-Encoding',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  };
+  if (req.headers['if-none-match'] === cached.etag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  if (/\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+    res.writeHead(200, {
+      ...headers, 'Content-Encoding': 'gzip', 'Content-Length': cached.gz.length,
+    });
+    res.end(req.method === 'HEAD' ? undefined : cached.gz);
+    return;
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': Buffer.byteLength(html) });
+  res.end(req.method === 'HEAD' ? undefined : html);
 }
 
 function readJsonBody(req, maxBytes = 20000) {
@@ -204,6 +258,11 @@ function loginRateLimited(req) {
     .split(',')[0].trim();
   const now = Date.now();
   const windowStart = now - 10 * 60 * 1000;
+  if (loginAttempts.size > 2000) {
+    for (const [k, list] of loginAttempts) {
+      if (!list.length || list[list.length - 1] <= windowStart) loginAttempts.delete(k);
+    }
+  }
   const attempts = (loginAttempts.get(ip) || []).filter((t) => t > windowStart);
   attempts.push(now);
   loginAttempts.set(ip, attempts);
@@ -234,16 +293,15 @@ function avatarUrl(userId, avatarHash) {
 /** そのユーザーが管理者（Administrator）であるBot参加サーバーのID一覧 */
 async function adminGuildIds(client, userId) {
   if (!client || !client.guilds) return [];
-  const ids = [];
-  for (const guild of client.guilds.cache.values()) {
-    if (guild.ownerId === String(userId)) { ids.push(guild.id); continue; }
+  // サーバーごとに並行確認（キャッシュ優先）して待ち時間を減らす
+  const checks = await Promise.all([...client.guilds.cache.values()].map(async (guild) => {
+    if (guild.ownerId === String(userId)) return guild.id;
     const member = guild.members.cache.get(String(userId))
       || await guild.members.fetch(String(userId)).catch(() => null);
-    if (member && member.permissions && member.permissions.has(PermissionFlagsBits.Administrator)) {
-      ids.push(guild.id);
-    }
-  }
-  return ids;
+    return member && member.permissions
+      && member.permissions.has(PermissionFlagsBits.Administrator) ? guild.id : null;
+  }));
+  return checks.filter(Boolean);
 }
 
 async function canManageGuild(client, guild, userId) {
@@ -1056,7 +1114,14 @@ async function handleScriptAction(req, res, action) {
 
 // ---------- 管理ページHTML ----------
 
+let adminPageCache = null;
 function adminPageHtml() {
+  if (adminPageCache) return adminPageCache;
+  adminPageCache = buildAdminPageHtml();
+  return adminPageCache;
+}
+
+function buildAdminPageHtml() {
   const clientId = process.env.CLIENT_ID || '';
   return `<!doctype html>
 <html lang="ja">
@@ -1401,6 +1466,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     document.getElementById('runnerLink').hidden = !data.isOwner;
   }
   function loadStatus() {
+    if (document.hidden) return;
     api('/api/admin/status').then(function (r) {
       if (r.status === 401 && statusTimer) { clearInterval(statusTimer); statusTimer = null; }
       renderStatus(r.data);
@@ -1411,6 +1477,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   function startStatusPolling() {
     loadStatus();
     if (!statusTimer) statusTimer = setInterval(loadStatus, 30000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) loadStatus();
+    });
   }
   document.getElementById('statusReload').onclick = loadStatus;
 
@@ -2082,25 +2151,13 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
 async function handleAdminRoute(req, res, url, deps = {}) {
   try {
     if (url.pathname === '/admin' && req.method === 'GET') {
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-      });
-      res.end(adminPageHtml());
+      sendPageHtml(req, res, adminPageHtml());
       return true;
     }
     if (url.pathname === '/runner' && req.method === 'GET') {
       // コードファイル起動の専用ページ。ページ自体はログイン画面で、
       // 利用可否はログイン後のAPI側でオーナー判定を必須にする。
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-      });
-      res.end(runnerPageHtml());
+      sendPageHtml(req, res, runnerPageHtml());
       return true;
     }
     if (url.pathname === '/api/admin/login' && req.method === 'POST') {

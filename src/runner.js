@@ -8,7 +8,14 @@
  * セッションは管理ページと共通（AUTH_SECRET署名・30分・HttpOnly Cookie）。
  */
 
+let runnerPageCache = null;
 function runnerPageHtml() {
+  if (runnerPageCache) return runnerPageCache;
+  runnerPageCache = buildRunnerPageHtml();
+  return runnerPageCache;
+}
+
+function buildRunnerPageHtml() {
   const clientId = process.env.CLIENT_ID || '';
   return `<!doctype html>
 <html lang="ja">
@@ -258,8 +265,18 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     if (username) document.getElementById('who').textContent = username + ' さん（オーナー）';
     loadStatus();
     loadScripts();
-    setInterval(loadStatus, 30000);
-    setInterval(loadScripts, 5000);
+    // タブが見えていない間は更新を止め、戻ったらすぐ更新する。
+    // 一覧は起動中があるときだけ5秒、それ以外は15秒間隔にする。
+    setInterval(function () { if (!document.hidden) loadStatus(); }, 30000);
+    (function pollScripts() {
+      setTimeout(function () {
+        if (!document.hidden) loadScripts();
+        pollScripts();
+      }, window.__runnerBusy ? 5000 : 15000);
+    })();
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { loadStatus(); loadScripts(); }
+    });
   }
 
   var params = new URLSearchParams(location.hash.slice(1));
@@ -716,6 +733,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         return;
       }
       scriptsData = r.data;
+      window.__runnerBusy = (r.data.scripts || []).some(function (sc) {
+        return sc.running || (sc.deps && sc.deps.installing);
+      });
       renderScripts();
     }).catch(function () { /* 次の自動更新で再試行 */ });
   }
@@ -729,6 +749,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       if (!r.data.ok) { show(msg2, r.data.error || '実行できませんでした', false); return; }
       selectedId = id;
       scriptsData = r.data;
+      window.__runnerBusy = (r.data.scripts || []).some(function (sc) {
+        return sc.running || (sc.deps && sc.deps.installing);
+      });
       renderScripts();
       show(msg2, r.data.message || '完了しました', true);
     }).catch(function () { show(msg2, '通信エラー', false); });
@@ -940,6 +963,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       editorDirty = false;
       selectedId = id;
       scriptsData = r.data;
+      window.__runnerBusy = (r.data.scripts || []).some(function (sc) {
+        return sc.running || (sc.deps && sc.deps.installing);
+      });
       renderScripts();
       editorMsg(r.data.message || '保存しました', true);
       if (restartAfter) {

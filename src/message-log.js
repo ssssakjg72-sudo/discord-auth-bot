@@ -510,7 +510,8 @@ async function sendEntry(guild, settings, entry, sendLog) {
   const embed = entryEmbed(entry);
   if (settings.messageLogChannelId) {
     try {
-      const channel = await guild.channels.fetch(settings.messageLogChannelId);
+      const channel = guild.channels.cache.get(settings.messageLogChannelId)
+        || await guild.channels.fetch(settings.messageLogChannelId);
       if (channel && channel.isTextBased()) {
         await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
         return true;
@@ -632,7 +633,8 @@ async function handleMessageLogCommand(interaction, ctx) {
     let permissionNote = '';
     const destinationId = settings.messageLogChannelId || settings.logChannelId;
     if (destinationId) {
-      const destination = await interaction.guild.channels.fetch(destinationId).catch(() => null);
+      const destination = interaction.guild.channels.cache.get(destinationId)
+        || await interaction.guild.channels.fetch(destinationId).catch(() => null);
       const me = interaction.guild.members.me;
       if (destination && me && typeof destination.permissionsFor === 'function') {
         const perms = destination.permissionsFor(me);

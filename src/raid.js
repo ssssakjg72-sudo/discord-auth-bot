@@ -189,7 +189,10 @@ function createRaidProtection({ sendLog, reportError }) {
     const state = stateFor(guild.id);
     const now = Date.now();
     const windowMs = Math.max(5, settings.raidWindowSeconds) * 1000;
-    state.joins = state.joins.filter((t) => now - t < windowMs);
+    // joinsは時系列順なので、古い分を先頭から落とすだけ（配列を作り直さない）
+    let drop = 0;
+    while (drop < state.joins.length && now - state.joins[drop] >= windowMs) drop += 1;
+    if (drop) state.joins.splice(0, drop);
     state.joins.push(now);
 
     if (!isRaidActive(guild.id) && state.joins.length >= Math.max(2, settings.raidJoinThreshold)) {
@@ -203,11 +206,11 @@ function createRaidProtection({ sendLog, reportError }) {
     // オーナーはスパム対策の対象外。
     if (isOwnerId(message.author.id)) return;
     const settings = getSettings(message.guild.id);
+    if (!settings.raidEnabled || !settings.raidSpamEnabled) return;
     // /計 の許可ユーザー・許可ロールはスパム対策の対象外。
     if (hasKeiEntry(settings, 'allow_user', message.author.id)) return;
-    const allowRoleIds = entriesOfType(settings, 'allow_role').map((entry) => entry.value);
-    if (allowRoleIds.some((roleId) => message.member.roles.cache.has(roleId))) return;
-    if (!settings.raidEnabled || !settings.raidSpamEnabled) return;
+    const allowRoles = entriesOfType(settings, 'allow_role');
+    if (allowRoles.some((entry) => message.member.roles.cache.has(entry.value))) return;
 
     // 管理者・モデレーターは対象外
     const perms = message.member.permissions;
@@ -216,9 +219,24 @@ function createRaidProtection({ sendLog, reportError }) {
     const key = `${message.guild.id}:${message.author.id}`;
     const now = Date.now();
     const windowMs = Math.max(1, settings.spamWindowSeconds) * 1000;
+    // 古い履歴キーをたまに掃除（長時間稼働でメモリが増え続けないように）
+    if (messageHistory.size > 2000) {
+      for (const [k, h] of messageHistory) {
+        const last = h.times.length ? h.times[h.times.length - 1] : 0;
+        if (now - Math.max(last, h.lastActionAt || 0) > 10 * 60 * 1000) {
+          messageHistory.delete(k);
+        }
+      }
+    }
     const history = messageHistory.get(key) || { times: [], mentions: [], lastActionAt: 0 };
-    history.times = history.times.filter((t) => now - t < windowMs);
-    history.mentions = history.mentions.filter((t) => now - t < windowMs);
+    // 時系列順なので先頭から落とすだけにする
+    let dropTimes = 0;
+    while (dropTimes < history.times.length && now - history.times[dropTimes] >= windowMs) dropTimes += 1;
+    if (dropTimes) history.times.splice(0, dropTimes);
+    let dropMentions = 0;
+    while (dropMentions < history.mentions.length
+      && now - history.mentions[dropMentions] >= windowMs) dropMentions += 1;
+    if (dropMentions) history.mentions.splice(0, dropMentions);
     history.times.push(now);
 
     const mentionCount =

@@ -112,12 +112,51 @@ function getKeiEntries(settings) {
   return settings && Array.isArray(settings.keiEntries) ? settings.keiEntries : [];
 }
 
+// 設定オブジェクト（settings.jsのキャッシュ）ごとに、種類別リスト・
+// 値セット・小文字化済みキーワードを一度だけ作って使い回す。
+// メッセージ毎に全件filter＋toLowerCaseするのを避ける。
+// keiEntries配列が差し替わったら（追加・削除時）作り直す。
+const keiIndexCache = new WeakMap();
+
+function keiIndex(settings) {
+  const entries = getKeiEntries(settings);
+  const cached = settings && typeof settings === 'object'
+    ? keiIndexCache.get(settings) : null;
+  if (cached && cached.entries === entries) return cached;
+  const byType = new Map();
+  const valueSets = new Map();
+  for (const entry of entries) {
+    if (!entry || entry.enabled === false) continue;
+    if (!byType.has(entry.type)) {
+      byType.set(entry.type, []);
+      valueSets.set(entry.type, new Set());
+    }
+    byType.get(entry.type).push(entry);
+    valueSets.get(entry.type).add(String(entry.value));
+  }
+  const index = {
+    entries,
+    byType,
+    valueSets,
+    // 禁止ワード／キーワードは小文字化を済ませておく
+    ngWords: (byType.get('ng_word') || []).map((entry) => ({
+      entry, needle: String(entry.value).toLowerCase(),
+    })),
+    keywords: (byType.get('keyword_response') || []).map((entry) => ({
+      entry, needle: String(entry.keyword || entry.value).toLowerCase(),
+    })),
+  };
+  if (settings && typeof settings === 'object') keiIndexCache.set(settings, index);
+  return index;
+}
+
 function entriesOfType(settings, typeValue) {
-  return getKeiEntries(settings).filter((entry) => entry.type === typeValue && entry.enabled !== false);
+  return keiIndex(settings).byType.get(typeValue) || [];
 }
 
 function hasKeiEntry(settings, typeValue, value) {
-  return entriesOfType(settings, typeValue).some((entry) => String(entry.value) === String(value));
+  const set = keiIndex(settings).valueSets.get(typeValue);
+  return Boolean(set && set.has(String(value)));
 }
 
 /** 追加する。重複なら追加せず既存を返す。 */
@@ -188,8 +227,23 @@ function createKeiRuntime({ sendLog, reportError }) {
     else console.error(`${context}エラー:`, err);
   }
 
+  function pruneCooldowns(now) {
+    // たまに古いキーを掃除して、長時間稼働でもメモリが増え続けないようにする
+    if (responseCooldown.size > 1000) {
+      for (const [k, at] of responseCooldown) {
+        if (now - at > 60 * 1000) responseCooldown.delete(k);
+      }
+    }
+    if (logCooldown.size > 1000) {
+      for (const [k, at] of logCooldown) {
+        if (now - at > 60 * 1000) logCooldown.delete(k);
+      }
+    }
+  }
+
   function shouldLog(key) {
     const now = Date.now();
+    pruneCooldowns(now);
     if (now - (logCooldown.get(key) || 0) < 60 * 1000) return false;
     logCooldown.set(key, now);
     return true;
@@ -257,10 +311,11 @@ function createKeiRuntime({ sendLog, reportError }) {
       return true;
     }
 
-    if (!owner && content) {
-      const lower = content.toLowerCase();
-      const hit = entriesOfType(settings, 'ng_word').find((entry) =>
-        lower.includes(String(entry.value).toLowerCase()));
+    const index = keiIndex(settings);
+    const lower = content ? content.toLowerCase() : '';
+    if (!owner && content && index.ngWords.length) {
+      const found = index.ngWords.find(({ needle }) => lower.includes(needle));
+      const hit = found ? found.entry : null;
       if (hit) {
         await message.delete().catch(() => {});
         if (shouldLog(`ng:${message.guild.id}:${message.author.id}:${hit.id}`)) {
@@ -276,10 +331,9 @@ function createKeiRuntime({ sendLog, reportError }) {
       }
     }
 
-    if (content && !(isStopped('autoResponse') && !owner)) {
-      const lower = content.toLowerCase();
-      const hit = entriesOfType(settings, 'keyword_response').find((entry) =>
-        lower.includes(String(entry.keyword || entry.value).toLowerCase()));
+    if (content && index.keywords.length && !(isStopped('autoResponse') && !owner)) {
+      const found = index.keywords.find(({ needle }) => lower.includes(needle));
+      const hit = found ? found.entry : null;
       if (hit) {
         const key = `${message.guild.id}:${hit.id}:${message.channel.id}`;
         const now = Date.now();
