@@ -56,7 +56,7 @@ function buildRunnerPageHtml() {
   .badge.on{background:linear-gradient(135deg,#248046,#2ecc71)} .badge.public{background:linear-gradient(135deg,#b25e09,#f0b232)}
   .badge.delete{background:#da373c}.badge.edit{background:#b58900}.badge.bot{background:var(--accent)}
   .ok{color:var(--ok)} .err{color:var(--err)}
-  #msg,#msg2,#msg3,#msg4,#msg5{white-space:pre-wrap;font-size:14px;line-height:1.6}
+  #msg,#msg2,#msg3,#msg4,#msg5,#sampleMsg{white-space:pre-wrap;font-size:14px;line-height:1.6}
   .statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:12px 0}
   .stat{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:14px;min-width:0}
   .stat .label{color:var(--muted);font-size:12px}.stat .value{font-size:20px;font-weight:800;margin-top:2px;overflow-wrap:anywhere}.stat .sub{color:var(--muted);font-size:12px;margin-top:2px}
@@ -163,14 +163,29 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <input type="text" id="envVoicevox" placeholder="例: http://127.0.0.1:50021（VOICEVOXエンジンが別途動いている場合のみ）" autocomplete="off">
       <p><button id="upload">アップロード</button></p>
       <p id="msg2"></p>
-      <h2 style="margin-top:20px">🔊 サンプル読み上げBot（discord.py）</h2>
-      <p class="muted">ボイスチャンネルでテキストを読み上げるサンプルです。トークンを入力してボタンを押すと、main.py＋requirements.txt（discord.py[voice]・gTTS・aiohttp）のプロジェクトを作成します（Bot用・自動インストールON）。起動後、Discordで <strong>!join</strong>（参加）／<strong>!leave</strong>（退出）。参加中はそのテキストチャンネルのメッセージを読み上げます。<br>
-      音声再生には <strong>ffmpeg</strong> が必要です（一覧の前提ツールに有無が表示されます）。<strong>VOICEVOX</strong> はエンジンが外部サーバーで別途動いている必要があります（このサーバー内では起動しません。127.0.0.1:50021 はこのサーバー自身を指すため、VOICEVOXを同じ環境で動かしていない限り使えません）。VOICEVOX_URLを空にすると無料TTSの <strong>gTTS</strong> で読み上げます（インターネット接続が必要）。</p>
-      <label for="sampleToken">Botトークン（環境変数として渡します。コードには書きません）</label>
-      <input type="password" id="sampleToken" placeholder="Discord Botトークン" autocomplete="off">
-      <label for="sampleVoicevox">VOICEVOX_URL（任意。空ならgTTS）</label>
+      <h2 style="margin-top:20px">🔊 読み上げBot（トークンを貼るだけ）</h2>
+      <p class="muted"><strong>Botトークンを貼ってボタンを押すだけ</strong>で、トークン確認 → 作成 → 依存パッケージの自動インストール → 自動起動まで進み、招待リンクも出ます。トークンは環境変数として渡し、コードには書きません。</p>
+      <div class="alert">先にDeveloper Portalで準備してください（1回だけ）:<br>
+      1. <a href="https://discord.com/developers/applications" target="_blank" rel="noopener">Developer Portal</a> → 自分のアプリ → <strong>Bot</strong> タブ<br>
+      2. <strong>Privileged Gateway Intents</strong> の <strong>Message Content Intent</strong> をONにして保存（自動読み上げに必須。Voice Statesは追加設定不要です）<br>
+      3. <strong>Reset Token</strong> でトークンをコピーして下に貼る（Application IDやClient Secretではありません）</div>
+      <label for="sampleToken">Botトークン（貼るだけ。確認してから作成します）</label>
+      <input type="password" id="sampleToken" placeholder="Discord Botトークンを貼ってください" autocomplete="off">
+      <label for="sampleEngine">声の種類</label>
+      <select id="sampleEngine">
+        <option value="auto">自動（VOICEVOX_URLがあればVOICEVOX、無ければgTTS）</option>
+        <option value="gtts">gTTS（無料・設定不要）</option>
+        <option value="voicevox">VOICEVOX（エンジンURLが必要）</option>
+      </select>
+      <label for="sampleVoicevox">VOICEVOX_URL（VOICEVOXを使う場合のみ。空ならgTTS）</label>
       <input type="text" id="sampleVoicevox" placeholder="例: https://your-voicevox.example.com" autocomplete="off">
-      <p><button id="sampleTts" type="button">🔊 読み上げBotを作成</button></p>
+      <label for="sampleSpeaker">VOICEVOX話者ID（任意。Discordで !voice 番号 でも変更できます）</label>
+      <input type="text" id="sampleSpeaker" inputmode="numeric" placeholder="例: 1" autocomplete="off">
+      <p class="muted">音声再生には <strong>ffmpeg</strong> が必要です（一覧の前提ツールに有無が表示されます）。<strong>VOICEVOX</strong> はエンジンが外部サーバーで別途動いている必要があります（このサーバー内では起動しません）。空なら無料TTSの <strong>gTTS</strong> で読み上げます。<br>
+      Discordでの使い方: ボイスチャンネルに入って <strong>!join</strong>（参加）／<strong>!leave</strong>（退出）／<strong>!help</strong>（コマンド一覧）。自動読み上げ・辞書（!dict add 草 わら）・声の切替（!voice）・速度（!speed）も使えます。</p>
+      <p><button id="sampleTts" type="button">🔊 トークンで作成して起動</button></p>
+      <p id="sampleMsg"></p>
+      <div id="sampleResult"></div>
     </div>
 
     <div class="card">
@@ -211,8 +226,6 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   var editorId = null;
   var editorDirty = false;
   var logMode = 'run'; // 'run' | 'install'
-  var SAMPLE_TTS_MAIN = "import asyncio\\nimport io\\nimport os\\n\\nimport aiohttp\\nimport discord\\nfrom gtts import gTTS\\n\\nTOKEN = os.getenv(\\"DISCORD_TOKEN\\", \\"\\")\\nVOICEVOX_URL = os.getenv(\\"VOICEVOX_URL\\", \\"\\").rstrip(\\"/\\")\\nVOICEVOX_SPEAKER = int(os.getenv(\\"VOICEVOX_SPEAKER\\", \\"1\\") or \\"1\\")\\n\\nintents = discord.Intents.default()\\nintents.message_content = True\\nintents.voice_states = True\\nclient = discord.Client(intents=intents)\\nqueues = {}\\nread_channels = {}\\n\\n\\nasync def synth_voicevox(text):\\n    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:\\n        async with session.post(\\n            VOICEVOX_URL + \\"/audio_query\\",\\n            params={\\"text\\": text, \\"speaker\\": VOICEVOX_SPEAKER},\\n        ) as resp:\\n            resp.raise_for_status()\\n            query = await resp.json()\\n        async with session.post(\\n            VOICEVOX_URL + \\"/synthesis\\",\\n            params={\\"speaker\\": VOICEVOX_SPEAKER},\\n            json=query,\\n        ) as resp:\\n            resp.raise_for_status()\\n            return await resp.read()\\n\\n\\ndef synth_gtts(text):\\n    buf = io.BytesIO()\\n    gTTS(text=text[:200], lang=\\"ja\\").write_to_fp(buf)\\n    return buf.getvalue()\\n\\n\\nasync def play_next(guild):\\n    queue = queues.get(guild.id)\\n    voice = guild.voice_client\\n    if not queue or not voice or not voice.is_connected():\\n        return\\n    text = queue.pop(0)\\n    try:\\n        if VOICEVOX_URL:\\n            audio = await synth_voicevox(text)\\n        else:\\n            audio = await asyncio.to_thread(synth_gtts, text)\\n        source = discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True)\\n        voice.play(source, after=lambda _e: asyncio.run_coroutine_threadsafe(\\n            play_next(guild), client.loop))\\n    except Exception as exc:\\n        print(\\"読み上げエラー:\\", exc)\\n        await play_next(guild)\\n\\n\\n@client.event\\nasync def on_ready():\\n    print(\\"読み上げBot起動:\\", client.user)\\n    print(\\"TTS:\\", \\"VOICEVOX \\" + VOICEVOX_URL if VOICEVOX_URL else \\"gTTS（無料）\\")\\n\\n\\n@client.event\\nasync def on_message(message):\\n    if message.author.bot or not message.guild:\\n        return\\n    content = message.content.strip()\\n    if content == \\"!join\\":\\n        if not message.author.voice or not message.author.voice.channel:\\n            await message.channel.send(\\"先にボイスチャンネルに入ってください\\")\\n            return\\n        channel = message.author.voice.channel\\n        if message.guild.voice_client:\\n            await message.guild.voice_client.move_to(channel)\\n        else:\\n            await channel.connect()\\n        read_channels[message.guild.id] = message.channel.id\\n        queues.setdefault(message.guild.id, [])\\n        await message.channel.send(\\"読み上げを開始します（!leave で退出）\\")\\n        return\\n    if content == \\"!leave\\":\\n        if message.guild.voice_client:\\n            await message.guild.voice_client.disconnect()\\n        read_channels.pop(message.guild.id, None)\\n        await message.channel.send(\\"退出しました\\")\\n        return\\n    if read_channels.get(message.guild.id) != message.channel.id:\\n        return\\n    if not content or content.startswith(\\"!\\"):\\n        return\\n    queue = queues.setdefault(message.guild.id, [])\\n    queue.append(content[:200])\\n    voice = message.guild.voice_client\\n    if voice and not voice.is_playing():\\n        await play_next(message.guild)\\n\\n\\nif not TOKEN:\\n    raise SystemExit(\\"DISCORD_TOKEN が未設定です。/runner の環境変数入力欄で設定してください\\")\\nclient.run(TOKEN)\\n";
-  var SAMPLE_TTS_REQ = "discord.py[voice]>=2.7.0\\ngTTS>=2.5.0\\naiohttp>=3.9.0\\n";
 
   function show(el, text, ok) {
     el.textContent = text || '';
@@ -986,41 +999,88 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   document.getElementById('editorSaveRestart').onclick = function () { saveEditor(true); };
 
 
-  // ---- サンプル読み上げBot ----
+  // ---- 読み上げBot（トークンを貼るだけ: 確認→作成→自動インストール→自動起動） ----
+  function sampleMsg(text, ok) {
+    show(document.getElementById('sampleMsg'), text, ok);
+  }
+  function checkTokenFormat(raw) {
+    var token = String(raw || '').trim().replace(/^["']|["']$/g, '').trim();
+    if (/^Bot\\s+/i.test(token)) token = token.replace(/^Bot\\s+/i, '').trim();
+    if (!token) return 'Botトークンを貼ってください（Developer Portal → Bot → Reset Token）';
+    if (/\\s/.test(token)) return 'トークンに空白や改行が混ざっています。トークンだけを1行で貼ってください';
+    if (/^mfa\\./i.test(token)) return 'それはユーザートークンの形式です。Botトークンを使ってください';
+    var parts = token.split('.');
+    if (parts.length !== 3 || parts.some(function (part) { return !/^[A-Za-z0-9_-]+$/.test(part); })) {
+      return 'Botトークンの形式ではありません（「.」で3つに分かれた文字列です）。Application IDやClient Secretではなく、Botタブのトークンを貼ってください';
+    }
+    if (parts[0].length < 20 || parts[0].length > 32 || parts[1].length < 5 || parts[1].length > 10
+      || parts[2].length < 20 || parts[2].length > 80) {
+      return 'Botトークンの長さが合いません。コピーが途中で切れていないか確認してください';
+    }
+    return '';
+  }
   document.getElementById('sampleTts').onclick = function () {
     var token = document.getElementById('sampleToken').value.trim();
     var voicevox = document.getElementById('sampleVoicevox').value.trim();
-    if (!token) { show(msg2, 'Botトークンを入力してください（環境変数として渡します）', false); return; }
+    var engine = document.getElementById('sampleEngine').value;
+    var speaker = document.getElementById('sampleSpeaker').value.trim();
+    var formatError = checkTokenFormat(token);
+    if (formatError) { sampleMsg('❌ ' + formatError, false); return; }
+    if (engine === 'voicevox' && !voicevox) {
+      sampleMsg('❌ VOICEVOXを使うにはVOICEVOX_URLが必要です。URLを入れるか、声をgTTSにしてください', false);
+      return;
+    }
+    if (speaker && !/^\\d{1,3}$/.test(speaker)) {
+      sampleMsg('❌ VOICEVOX話者IDは0〜999の整数で指定してください', false);
+      return;
+    }
     var btn = this;
     btn.disabled = true;
-    var envVars = { DISCORD_TOKEN: token };
-    if (voicevox) envVars.VOICEVOX_URL = voicevox;
-    api('/api/admin/scripts/upload-multi', {
+    btn.textContent = '確認・作成中…';
+    document.getElementById('sampleResult').innerHTML = '';
+    sampleMsg('① トークンをDiscordで確認中… ② 作成 ③ 依存を自動インストール ④ 自動起動、まで一気に進めます', true);
+    api('/api/admin/scripts/create-tts-bot', {
       method: 'POST',
       body: JSON.stringify({
-        files: [
-          { name: 'main.py', content: SAMPLE_TTS_MAIN },
-          { name: 'requirements.txt', content: SAMPLE_TTS_REQ },
-        ],
-        options: {
-          kind: 'bot',
-          nodeVersion: 'auto',
-          pythonVersion: document.getElementById('pythonSelect').value,
-          autoRestart: true,
-          autoInstall: true,
-          projectName: '読み上げBot（サンプル）',
-          envVars: envVars,
-        },
+        token: token,
+        voicevoxUrl: voicevox,
+        voicevoxSpeaker: speaker,
+        engine: engine,
+        pythonVersion: document.getElementById('pythonSelect').value,
       }),
     }).then(function (r) {
       btn.disabled = false;
-      if (!r.data.ok) { show(msg2, r.data.error || '作成できませんでした', false); return; }
+      btn.textContent = '🔊 トークンで作成して起動';
+      if (!r.data.ok) {
+        sampleMsg('❌ ' + (r.data.error || '作成できませんでした'), false);
+        return;
+      }
       scriptsData = r.data;
       if (r.data.script) selectedId = r.data.script.id;
+      logMode = r.data.installing ? 'install' : 'run';
+      window.__runnerBusy = true;
       renderScripts();
       document.getElementById('sampleToken').value = '';
-      show(msg2, '✅ 読み上げBotを作成しました。「📦 インストールして起動」または「起動」を押してください（依存は自動インストール）。Discordで !join / !leave が使えます。', true);
-    }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
+      sampleMsg((r.data.warning ? '⚠️ ' : '✅ ') + (r.data.message || '読み上げBotを作成しました'), !r.data.warning);
+      var invite = String(r.data.inviteUrl || '');
+      if (invite.indexOf('https://discord.com/oauth2/authorize?') === 0) {
+        var botName = (r.data.bot && r.data.bot.username) || '読み上げBot';
+        document.getElementById('sampleResult').innerHTML =
+          '<div class="alert" style="margin:12px 0">'
+          + '<strong>次は招待だけです。</strong>「' + esc(botName) + '」をサーバーに入れてください'
+          + '（接続・発言・メッセージ送信などの権限付きリンクです）。<br>'
+          + '<a href="' + esc(invite) + '" target="_blank" rel="noopener">' + esc(invite) + '</a><br>'
+          + '<a class="btn" href="' + esc(invite) + '" target="_blank" rel="noopener" style="margin-top:10px">サーバーに招待する</a>'
+          + '<p class="muted" style="margin:10px 0 0">招待できたら、ボイスチャンネルに入ってテキストチャンネルで <strong>!join</strong> と送ってください。'
+          + 'そのチャンネルのメッセージを自動で読み上げます（!help でコマンド一覧）。'
+          + '読み上げない場合は、Developer Portal → Bot で <strong>Message Content Intent</strong> がONか確認してください。</p>'
+          + '</div>';
+      }
+    }).catch(function () {
+      btn.disabled = false;
+      btn.textContent = '🔊 トークンで作成して起動';
+      sampleMsg('❌ 通信エラー。Botが起動中か確認して、もう一度押してください', false);
+    });
   };
 
   // ---- アップロード ----

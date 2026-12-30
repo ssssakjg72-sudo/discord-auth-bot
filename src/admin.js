@@ -27,6 +27,8 @@
  * - GET  /api/admin/scripts  : アップロード済みファイル一覧・ログ（オーナー専用）
  * - POST /api/admin/scripts/upload|run|stop|delete|publish|configure
  *       |ping|replace|code|update-code|restart|install|install-cancel
+ *       |create-tts-bot（読み上げBotをトークン確認→作成→自動インストール
+ *                              →自動起動までワンタップ。招待リンク付き）
  *                              （installはZip内package.json/requirements.txtの
  *                              依存パッケージをプロジェクトフォルダ内へ入れる）
  *                            : JS/Python/HTMLファイルの追加・起動・停止・削除・公開切替
@@ -1105,6 +1107,16 @@ async function handleScriptAction(req, res, action) {
   else if (action === 'restart') result = await scriptsRunner.restartScript(parsed.id);
   else if (action === 'install') result = await scriptsRunner.installScript(parsed.id, { autoStart: Boolean(parsed.autoStart), force: Boolean(parsed.force) });
   else if (action === 'install-cancel') result = scriptsRunner.cancelInstall(parsed.id);
+  else if (action === 'create-tts-bot') {
+    // トークンはここで受け取って環境変数として渡すだけ。ログには出さない
+    result = await scriptsRunner.createTtsBot({
+      token: parsed.token,
+      voicevoxUrl: parsed.voicevoxUrl,
+      voicevoxSpeaker: parsed.voicevoxSpeaker,
+      engine: parsed.engine,
+      pythonVersion: parsed.pythonVersion,
+    });
+  }
   else return sendAdminJson(res, 404, { ok: false, error: 'not found' });
 
   if (!result.ok) return sendAdminJson(res, 400, result);
@@ -2208,7 +2220,7 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       handleScriptsList(req, res);
       return true;
     }
-    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|upload-multi|run|stop|delete|publish|configure|ping|replace|code|update-code|restart|install|install-cancel)$/);
+    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|upload-multi|run|stop|delete|publish|configure|ping|replace|code|update-code|restart|install|install-cancel|create-tts-bot)$/);
     if (scriptAction && req.method === 'POST') {
       await handleScriptAction(req, res, scriptAction[1]);
       return true;

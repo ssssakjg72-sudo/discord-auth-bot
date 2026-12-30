@@ -87,6 +87,14 @@ const { spawn, spawnSync } = require('child_process');
  * 再起動・再デプロイで消える場合がある）。
  */
 
+const {
+  TTS_BOT_MAIN,
+  TTS_BOT_REQUIREMENTS,
+  validateDiscordBotToken,
+  verifyDiscordBotToken,
+  buildTtsInviteUrl,
+} = require('./tts-bot');
+
 const BASE_DIR = process.env.SCRIPTS_DIR
   || path.join(__dirname, '..', 'data', 'scripts');
 const FILES_DIR = path.join(BASE_DIR, 'files');
@@ -2113,6 +2121,153 @@ function uploadProject(filesInput, options) {
 }
 
 /**
+ * サンプル読み上げBotを、トークンを貼るだけで作成→自動インストール→
+ * 自動起動まで進める（/runner のワンタップ作成）。
+ * - トークンは形式チェック＋Discord API確認を通ったものだけ使う
+ * - コードには直書きせず、環境変数 DISCORD_TOKEN で子プロセスへ渡す
+ * - 同じトークンの読み上げBotが既にあれば作り直さず、それを起動する
+ * options: {token, voicevoxUrl, voicevoxSpeaker, engine, pythonVersion,
+ *           autoStart (既定true), fetchImpl (テスト用)}
+ */
+async function createTtsBot(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const format = validateDiscordBotToken(opts.token);
+  if (!format.ok) return { ok: false, error: format.error };
+
+  const engine = ['auto', 'gtts', 'voicevox'].includes(String(opts.engine || 'auto').toLowerCase())
+    ? String(opts.engine || 'auto').toLowerCase()
+    : null;
+  if (!engine) return { ok: false, error: '声の種類の指定が正しくありません（auto / gtts / voicevox）' };
+
+  let voicevoxUrl = String(opts.voicevoxUrl || '').trim().replace(/\/+$/, '');
+  if (voicevoxUrl) {
+    let parsed = null;
+    try { parsed = new URL(voicevoxUrl); } catch { parsed = null; }
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+      return {
+        ok: false,
+        error: 'VOICEVOX_URLの形式が正しくありません（例: https://your-voicevox.example.com）。'
+          + '空にすると無料TTSのgTTSで読み上げます',
+      };
+    }
+    voicevoxUrl = parsed.toString().replace(/\/+$/, '');
+  }
+  if (engine === 'voicevox' && !voicevoxUrl) {
+    return {
+      ok: false,
+      error: 'VOICEVOXを使うにはVOICEVOX_URLが必要です。エンジンのURLを入れるか、声をgTTSにしてください',
+    };
+  }
+  let speaker = 1;
+  if (opts.voicevoxSpeaker !== undefined && opts.voicevoxSpeaker !== null
+    && String(opts.voicevoxSpeaker).trim() !== '') {
+    speaker = Number(opts.voicevoxSpeaker);
+    if (!Number.isInteger(speaker) || speaker < 0 || speaker > 999) {
+      return { ok: false, error: 'VOICEVOXの話者IDは0〜999の整数で指定してください' };
+    }
+  }
+
+  const verified = await verifyDiscordBotToken(format.token, { fetchImpl: opts.fetchImpl });
+  if (!verified.ok) return { ok: false, error: verified.error };
+  const inviteUrl = buildTtsInviteUrl(verified.botId);
+  const envVars = {
+    DISCORD_TOKEN: format.token,
+    TTS_ENGINE: engine,
+    VOICEVOX_SPEAKER: String(speaker),
+  };
+  if (voicevoxUrl) envVars.VOICEVOX_URL = voicevoxUrl;
+
+  let script = scripts.find(
+    (s) => s.envVars && s.envVars.DISCORD_TOKEN === format.token,
+  ) || null;
+  const existing = Boolean(script);
+  if (script) {
+    // 声の設定だけ更新して、既存の読み上げBotをそのまま使う
+    script.envVars = { ...(script.envVars || {}), ...envVars };
+    if (!voicevoxUrl) delete script.envVars.VOICEVOX_URL;
+    script.kind = 'bot';
+    script.autoRestart = true;
+    script.autoInstall = true;
+    try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+  } else {
+    const created = uploadProject(
+      [
+        { name: 'main.py', content: TTS_BOT_MAIN },
+        { name: 'requirements.txt', content: TTS_BOT_REQUIREMENTS },
+      ],
+      {
+        kind: 'bot',
+        pythonVersion: opts.pythonVersion,
+        autoRestart: true,
+        autoInstall: true,
+        projectName: `読み上げBot（${verified.username}）`,
+        envVars,
+      },
+    );
+    if (!created.ok) {
+      return { ok: false, error: created.error, inviteUrl, bot: verified };
+    }
+    script = findScript(created.script.id);
+  }
+
+  const base = {
+    ok: true,
+    existing,
+    bot: { id: verified.botId, username: verified.username },
+    inviteUrl,
+    // 招待前に必要な設定の案内（画面表示用）
+    intents: [
+      'Developer Portal → Bot → Privileged Gateway Intents で「Message Content Intent」をONにして保存',
+      'Voice States は特権Intentではないので追加設定は不要です（コード側で有効化済み）',
+      '招待リンクの権限（接続・発言・メッセージ送信など）はそのまま許可してください',
+    ],
+  };
+  if (opts.autoStart === false) {
+    return {
+      ...base,
+      script: publicScript(script),
+      started: false,
+      installing: installs.has(script.id),
+      message: `読み上げBot「${verified.username}」を作成しました`,
+    };
+  }
+  if (running.has(script.id)) {
+    return {
+      ...base,
+      script: publicScript(script),
+      started: true,
+      installing: false,
+      message: `読み上げBot「${verified.username}」はすでに起動中です。招待リンクからサーバーに入れて、ボイスチャンネルで !join してください`,
+    };
+  }
+  // runScript は依存が未インストールなら自動インストール→完了後に自動起動する
+  const started = await runScript(script.id);
+  if (!started.ok) {
+    return {
+      ...base,
+      script: publicScript(script),
+      started: false,
+      installing: installs.has(script.id),
+      warning: started.error,
+      message: `読み上げBot「${verified.username}」を作成しましたが、自動起動できませんでした: ${started.error}`
+        + '。一覧の「起動」ボタンからもう一度試せます',
+    };
+  }
+  const installing = installs.has(script.id);
+  return {
+    ...base,
+    script: publicScript(script),
+    started: !installing,
+    installing,
+    message: installing
+      ? `読み上げBot「${verified.username}」を作成しました。依存パッケージを自動インストール中です。`
+        + '終わったら自動で起動します。招待リンクからサーバーに入れておいてください'
+      : `読み上げBot「${verified.username}」を作成して起動しました。`
+        + '招待リンクからサーバーに入れて、ボイスチャンネルで !join してください',
+  };
+}
+
+/**
  * アップロード済みファイルを新しいファイルで置き換える（途中で変更）。
  * ID・用途・ランタイム設定・公開設定・URLはそのまま引き継ぐ。
  * 起動中でも保存でき、再起動で反映される。検証に失敗したら元のまま。
@@ -3188,6 +3343,7 @@ module.exports = {
   listScripts,
   uploadScript,
   uploadProject,
+  createTtsBot,
   isMacMetadata,
   mediaToolsInfo,
   replaceScript,
