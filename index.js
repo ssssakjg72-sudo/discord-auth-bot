@@ -71,6 +71,12 @@ const {
   keiCounts,
   createKeiRuntime,
 } = require('./src/kei');
+const {
+  featureCommands,
+  handleFeatureCommand,
+  handleMessageForLevel,
+  handleMemberAddWelcome,
+} = require('./src/features');
 
 const { BOT_TOKEN, CLIENT_ID, GUILD_ID, AUTH_SECRET } = process.env;
 if (!BOT_TOKEN || !CLIENT_ID || !AUTH_SECRET) {
@@ -149,15 +155,46 @@ const commands = [
       o.setName('ログテスト').setDescription('ONにすると管理ログチャンネルへテスト送信します').setRequired(false),
     ),
 ].map((c) => c.toJSON());
+commands.push(...featureCommands);
 
-async function registerCommands() {
-  const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
-  if (GUILD_ID) {
-    await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-    console.log('スラッシュコマンド登録完了（サーバー専用・即時反映）');
-  } else {
-    await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
-    console.log('スラッシュコマンド登録完了（全体・反映まで最大1時間）');
+/**
+ * スラッシュコマンド登録。
+ * 全体（グローバル）登録は反映まで最大1時間かかり「コマンドが出ない」原因になるため、
+ * Botが参加している全サーバーへギルドコマンドとして登録する（即時反映）。
+ * 旧グローバル登録が残っているとコマンドが二重表示されるので、空で上書きして消す。
+ * 新しくサーバーに参加したときも guildCreate で即時登録する。
+ */
+const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
+
+async function registerCommandsForGuild(guildId, guildName) {
+  await rest.put(Routes.applicationGuildCommands(CLIENT_ID, guildId), { body: commands });
+  console.log(
+    `スラッシュコマンド登録完了（即時反映）: ${guildName ? `${guildName} ` : ''}guild=${guildId} 全${commands.length}件`,
+  );
+}
+
+async function registerCommandsEverywhere() {
+  // 旧グローバルコマンドを消して二重表示・古いコマンド残りを防ぐ
+  try {
+    await rest.put(Routes.applicationCommands(CLIENT_ID), { body: [] });
+    console.log('旧グローバルコマンドをクリアしました（ギルド即時登録に統一）');
+  } catch (err) {
+    console.warn('旧グローバルコマンドのクリアに失敗（続行します）:', err.message);
+  }
+  const guilds = [...client.guilds.cache.values()];
+  if (GUILD_ID && !guilds.some((g) => g.id === GUILD_ID)) {
+    guilds.push({ id: GUILD_ID, name: '(GUILD_ID指定)' });
+  }
+  if (guilds.length === 0) {
+    console.warn('参加サーバーがまだないためコマンド登録を保留します。招待され次第、即時登録します。');
+    return;
+  }
+  for (const guild of guilds) {
+    try {
+      await registerCommandsForGuild(guild.id, guild.name);
+    } catch (err) {
+      console.error(`コマンド登録失敗: guild=${guild.id}`, err);
+    }
   }
 }
 
@@ -310,6 +347,7 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildMessageReactions,
     // /計 の禁止ワード・キーワード応答に必要。Developer Portalでも有効化すること（README参照）。
     GatewayIntentBits.MessageContent,
   ],
@@ -325,6 +363,7 @@ client.on('guildMemberAdd', async (member) => {
     const result = await kei.handleMemberAdd(member);
     if (result && result.blocked) return;
     await raid.handleMemberAdd(member);
+    await handleMemberAddWelcome(member);
   } catch (err) {
     await reportError('メンバー参加処理（/計・嵐対策）', err, {
       guild: member.guild,
@@ -340,6 +379,7 @@ client.on('messageCreate', async (message) => {
     const deleted = await kei.handleMessage(message);
     if (deleted) return;
     await raid.handleMessage(message);
+    await handleMessageForLevel(message);
   } catch (err) {
     await reportError('メッセージ処理（/計・嵐対策）', err, {
       guild: message.guild,
@@ -363,12 +403,25 @@ process.on('unhandledRejection', (err) => {
   );
 });
 
-client.once('ready', () => {
-  console.log(`ログイン完了: ${client.user.tag}`);
+client.once('ready', async () => {
+  console.log(`ログイン完了: ${client.user.tag}（参加サーバー: ${client.guilds.cache.size}件）`);
+  // 参加中の全サーバーへギルドコマンドを即時登録（コマンドが出ない問題の対策）
+  await registerCommandsEverywhere().catch((err) => console.error('コマンド登録エラー:', err));
+});
+
+// 新しいサーバーに招待されたら、その場でコマンドを即時登録する
+client.on('guildCreate', async (guild) => {
+  console.log(`新しいサーバーに参加: ${guild.name} (${guild.id})`);
+  await registerCommandsForGuild(guild.id, guild.name).catch((err) =>
+    console.error(`コマンド登録失敗: guild=${guild.id}`, err),
+  );
 });
 
 client.on('interactionCreate', async (interaction) => {
   try {
+    // ---- 便利機能コマンド（/ヘルプ /投票 /レベル など） ----
+    if (await handleFeatureCommand(interaction, { canManage, denyIfCannotManage })) return;
+
     // ---- /認証設定 ----
     if (interaction.isChatInputCommand() && interaction.commandName === '認証設定') {
       if (await denyIfCannotManage(interaction)) return;
@@ -834,9 +887,8 @@ startHttpServer({
     return reportError(context, err, { guild });
   },
 });
-registerCommands()
-  .then(() => client.login(BOT_TOKEN))
-  .catch((err) => {
-    console.error('起動エラー:', err);
-    process.exit(1);
-  });
+// コマンド登録はログイン後（ready）に参加サーバー全部へ即時登録する
+client.login(BOT_TOKEN).catch((err) => {
+  console.error('起動エラー:', err);
+  process.exit(1);
+});
