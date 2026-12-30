@@ -17,51 +17,80 @@ function runnerPageHtml() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>コードランナー（オーナー専用）</title>
 <style>
-  * { box-sizing: border-box; }
-  [hidden] { display:none !important; }
-  html, body { max-width:100%; overflow-x:hidden; }
-  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:#1e1f22; color:#f2f3f5; margin:0; padding:24px 16px; }
-  .wrap { width:100%; max-width:860px; margin:0 auto; min-width:0; }
-  .card { background:#2b2d31; border-radius:16px; padding:20px; margin-bottom:16px; min-width:0; overflow-wrap:anywhere; }
-  .alert { background:#3a2d1e; border:1px solid #f0b232; border-radius:12px; padding:16px; margin:16px 0; line-height:1.7; font-size:14px; }
-  h1 { font-size:20px; margin:0 0 8px; }
-  h2 { font-size:16px; margin:0 0 12px; }
-  .muted { color:#b5bac1; font-size:13px; line-height:1.7; }
-  label { display:block; font-size:13px; color:#b5bac1; margin:14px 0 6px; }
-  input[type="text"], input[type="file"], textarea { display:block; width:100%; max-width:100%; min-width:0; padding:12px; border-radius:10px; border:1px solid #3f4147;
-    background:#1e1f22; color:#f2f3f5; font-size:16px; }
-  textarea { resize:vertical; min-height:140px; line-height:1.6; font-family:ui-monospace, monospace; font-size:14px; }
-  button, a.btn { display:inline-block; background:#5865f2; color:#fff; border:0; border-radius:10px;
-    padding:13px 20px; font-size:16px; font-weight:700; cursor:pointer; text-decoration:none; white-space:nowrap; }
-  button:disabled { opacity:.5; }
-  button.sub { background:#3f4147; font-size:14px; padding:10px 14px; }
-  button.danger { background:#da373c; font-size:13px; padding:8px 12px; }
-  button.start { background:#248046; font-size:14px; padding:10px 14px; }
-  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
-  .grow { flex:1 1 auto; min-width:0; }
-  .entry { display:flex; gap:10px; align-items:center; background:#1e1f22; border-radius:10px;
-    padding:10px 12px; margin-bottom:8px; flex-wrap:wrap; }
-  .entry .meta { flex:1; min-width:160px; word-break:break-all; font-size:14px; }
-  .entry .type { color:#b5bac1; font-size:12px; }
-  .badge { display:inline-block; border-radius:6px; padding:1px 7px; font-size:12px; font-weight:700; color:#fff; background:#4e5058; }
-  .badge.on { background:#248046; }
-  .ok { color:#57f287; } .err { color:#f04747; }
-  #msg, #msg2 { white-space:pre-wrap; font-size:14px; line-height:1.6; }
-  .statgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin:12px 0; }
-  .stat { background:#1e1f22; border-radius:10px; padding:12px; min-width:0; }
-  .stat .label { color:#b5bac1; font-size:12px; }
-  .stat .value { font-size:20px; font-weight:700; margin-top:2px; overflow-wrap:anywhere; }
-  .stat .sub { color:#b5bac1; font-size:12px; margin-top:2px; }
-  .dot { display:inline-block; width:12px; height:12px; border-radius:50%; background:#f04747; vertical-align:middle; }
-  .dot.on { background:#57f287; }
-  pre.logs { background:#111214; border-radius:10px; padding:12px; max-height:420px; overflow:auto;
-    white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.6; }
-  a { color:#00a8fc; }
+  :root{--bg:#0b1226;--bg2:#111c3f;--card:rgba(27,38,76,.88);--card2:#16224a;--surface:#0e1734;--text:#f4f7ff;--muted:#aebadd;--border:rgba(147,170,255,.28);--accent:#5865f2;--accent2:#00a8fc;--pink:#ff8fb5;--ok:#57f287;--err:#ff7b7b;--warn:#f0b232;--shadow:0 18px 45px rgba(2,6,24,.45);--input:#0b1430}
+  @media (prefers-color-scheme: light){:root:not([data-theme="dark"]){--bg:#eef3ff;--bg2:#dce9ff;--card:rgba(255,255,255,.92);--card2:#f2f6ff;--surface:#e8efff;--text:#16224a;--muted:#52608a;--border:rgba(88,101,242,.25);--shadow:0 16px 38px rgba(54,78,160,.18);--input:#fff;--ok:#12805c;--err:#c92a2a}}
+  :root[data-theme="light"]{--bg:#eef3ff;--bg2:#dce9ff;--card:rgba(255,255,255,.92);--card2:#f2f6ff;--surface:#e8efff;--text:#16224a;--muted:#52608a;--border:rgba(88,101,242,.25);--shadow:0 16px 38px rgba(54,78,160,.18);--input:#fff;--ok:#12805c;--err:#c92a2a}
+  *{box-sizing:border-box} [hidden]{display:none!important} html,body{max-width:100%;overflow-x:hidden}
+  body{font-family:"Hiragino Maru Gothic ProN","Hiragino Sans",system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--text);margin:0;padding:28px 16px 48px;background:radial-gradient(900px 500px at 15% -10%,rgba(0,168,252,.35),transparent 60%),radial-gradient(800px 500px at 95% 0%,rgba(255,143,181,.28),transparent 55%),linear-gradient(160deg,var(--bg),var(--bg2));min-height:100vh}
+  .wrap{width:100%;max-width:880px;margin:0 auto;min-width:0}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:24px;padding:22px;margin-bottom:18px;min-width:0;overflow-wrap:anywhere;box-shadow:var(--shadow);backdrop-filter:blur(10px)}
+  .hero{position:relative;overflow:hidden;background:linear-gradient(135deg,#1b2a6b,#5865f2 55%,#00a8fc);color:#fff;border:0}
+  .hero::after{content:"✦ ✧ ✦";position:absolute;right:18px;top:12px;opacity:.55;letter-spacing:8px}
+  .hero .muted{color:#dbe4ff} .hero h1{font-size:26px;letter-spacing:.02em}
+  .alert{background:color-mix(in srgb,var(--warn) 16%,var(--card));border:1px solid var(--warn);border-radius:16px;padding:16px;margin:16px 0;line-height:1.7;font-size:14px}
+  .alert a{color:var(--accent2);font-weight:700;word-break:break-all}
+  h1{font-size:21px;margin:0 0 8px} h2{font-size:17px;margin:0 0 12px}
+  .muted{color:var(--muted);font-size:13px;line-height:1.7}
+  label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px;font-weight:600}
+  select,input[type="text"],input[type="file"],textarea{display:block;width:100%;max-width:100%;min-width:0;padding:12px 14px;border-radius:14px;border:1.5px solid var(--border);background:var(--input);color:var(--text);font-size:16px;text-overflow:ellipsis;transition:border-color .15s,box-shadow .15s}
+  select:focus,input:focus,textarea:focus{outline:none;border-color:var(--accent2);box-shadow:0 0 0 4px rgba(0,168,252,.22)}
+  textarea{resize:vertical;min-height:120px;line-height:1.6}
+  button,a.btn{display:inline-block;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:0;border-radius:999px;padding:13px 22px;font-size:16px;font-weight:700;cursor:pointer;text-decoration:none;white-space:nowrap;box-shadow:0 8px 20px rgba(88,101,242,.35);transition:transform .12s,filter .12s}
+  button:hover,a.btn:hover{filter:brightness(1.1);transform:translateY(-1px)} button:active{transform:translateY(0)}
+  button:disabled{opacity:.5;cursor:not-allowed;transform:none}
+  button.sub,a.btn.sub{background:var(--surface);color:var(--text);border:1px solid var(--border);box-shadow:none;font-size:14px;padding:10px 16px}
+  button.danger{background:linear-gradient(135deg,#da373c,#ff6b81);font-size:13px;padding:8px 14px}
+  button.start{background:linear-gradient(135deg,#248046,#2ecc71);font-size:14px;padding:10px 16px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center} .grow{flex:1 1 auto;min-width:0}
+  .entry{display:flex;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:12px 14px;margin-bottom:10px;flex-wrap:wrap}
+  .entry .meta{flex:1;min-width:160px;word-break:break-all;font-size:14px}
+  .entry .type{color:var(--muted);font-size:12px;margin-top:3px;line-height:1.6}
+  .badge{display:inline-block;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:700;color:#fff;background:#64709e;vertical-align:middle}
+  .badge.on{background:linear-gradient(135deg,#248046,#2ecc71)} .badge.public{background:linear-gradient(135deg,#b25e09,#f0b232)}
+  .badge.delete{background:#da373c}.badge.edit{background:#b58900}.badge.bot{background:var(--accent)}
+  .ok{color:var(--ok)} .err{color:var(--err)}
+  #msg,#msg2,#msg3,#msg4,#msg5{white-space:pre-wrap;font-size:14px;line-height:1.6}
+  .statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:12px 0}
+  .stat{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:14px;min-width:0}
+  .stat .label{color:var(--muted);font-size:12px}.stat .value{font-size:20px;font-weight:800;margin-top:2px;overflow-wrap:anywhere}.stat .sub{color:var(--muted);font-size:12px;margin-top:2px}
+  .dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:#f04747;vertical-align:middle;box-shadow:0 0 0 4px rgba(240,71,71,.18)}
+  .dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(87,242,135,.2)}
+  pre.logs{background:#0a0f24;color:#d7e3ff;border:1px solid var(--border);border-radius:16px;padding:14px;max-height:440px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.65;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+  a{color:var(--accent2)} img.avatar{width:40px;height:40px;border-radius:50%;vertical-align:middle}
+  .check{display:flex;gap:8px;align-items:flex-start;font-size:14px;margin:14px 0}.check input{width:20px;height:20px;margin-top:1px;flex:0 0 auto;accent-color:var(--accent)}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 10px}.tabs button{background:var(--surface);color:var(--text);border:1px solid var(--border);box-shadow:none;font-size:14px;padding:10px 16px}.tabs button.active{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff}
+  .loglist{max-height:560px;overflow-y:auto;padding-right:2px}
+  .logmsg{display:flex;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:12px 14px;margin-bottom:10px;min-width:0}
+  .logmsg img.avatar{width:36px;height:36px;flex:0 0 auto}.logmsg .body{flex:1;min-width:0}
+  .logmsg .head{font-size:13px;color:var(--muted);word-break:break-all}.logmsg .head strong{color:var(--text);font-size:14px}
+  .logmsg .content{white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.6;margin-top:2px}
+  .logmsg .attach{font-size:13px;margin-top:4px;word-break:break-all}.logmsg .actions{margin-top:8px}.replyForm{margin-top:10px}.replyForm textarea{min-height:70px}
+  .guildrow{display:flex;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:12px 14px;margin-bottom:10px;min-width:0}
+  .guildrow img.avatar{width:36px;height:36px;flex:0 0 auto}.guildrow .meta{flex:1;min-width:0;word-break:break-all;font-size:14px}
+  .dropzone{border:2.5px dashed var(--accent2);border-radius:20px;padding:26px 16px;text-align:center;background:color-mix(in srgb,var(--accent2) 8%,transparent);cursor:pointer;transition:background .15s,transform .15s}
+  .dropzone:hover,.dropzone.drag{background:color-mix(in srgb,var(--accent2) 20%,transparent);transform:scale(1.01)}
+  .dropzone .big{font-size:34px;line-height:1}.dropzone input[type="file"]{display:none}
+  .preview{margin-top:12px}.preview iframe{width:100%;height:320px;border:1px solid var(--border);border-radius:16px;background:#fff}
+  .preview pre{background:#0a0f24;color:#d7e3ff;border-radius:16px;padding:14px;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+  .themebar{display:flex;justify-content:flex-end;margin-bottom:12px}
+  @media (max-width:520px){body{padding:14px 10px 36px}.card{padding:16px;border-radius:18px}button,a.btn{max-width:100%}.hero h1{font-size:22px}}
+
+  textarea{font-family:ui-monospace,monospace;font-size:14px;min-height:140px}
+  @media(min-width:900px){.wrap{max-width:980px}}
 </style>
+
+<script>
+(function(){try{var t=localStorage.getItem('tubasa-theme');if(t)document.documentElement.dataset.theme=t;}catch(e){}
+document.addEventListener('DOMContentLoaded',function(){var b=document.getElementById('themeToggle');if(!b)return;
+function label(){b.textContent=document.documentElement.dataset.theme==='light'?'🌙 ダーク':'☀️ ライト';}
+b.onclick=function(){var cur=document.documentElement.dataset.theme;if(!cur)cur=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=next;try{localStorage.setItem('tubasa-theme',next);}catch(e){}label();};label();});})();
+</script>
 </head>
 <body>
 <div class="wrap">
-  <div class="card" id="loginCard">
+  <div class="themebar"><button class="sub" id="themeToggle" type="button">☀️ ライト</button></div>
+  <div class="card hero" id="loginCard">
     <h1>▶️ コードランナー（オーナー専用）</h1>
     <p class="muted">JavaScript / TypeScript / Python / HTML・CSS・JSON等の静的ファイル / Zipプロジェクトをアップロードして、このサーバー上で起動・停止できます。Webアプリや静的サイトはURLで開けて、選べば公開もできます。<br>
     使えるのはBotオーナーだけです。Discord公式の認証画面でオーナー本人確認をしてから使えます（セッションは30分）。</p>
@@ -70,7 +99,7 @@ function runnerPageHtml() {
   </div>
 
   <div id="main" hidden>
-    <div class="card">
+    <div class="card hero">
       <div class="row">
         <div class="grow"><h1 style="margin:0">▶️ コードランナー</h1>
         <div class="muted" id="who"></div></div>
@@ -91,7 +120,17 @@ function runnerPageHtml() {
       <h2 style="margin-top:16px">対応形式</h2>
       <div id="formats"><p class="muted">JavaScript（.js/.mjs/.cjs）/ TypeScript（.ts/.mts/.cts/.tsx）/ Python（.py）/ HTML（.html/.htm）/ CSS・JSON・テキスト等（.css/.json/.txt/.md/.xml/.svg/.csv）/ Zipプロジェクト（.zip・複数ファイル構成）</p></div>
       <label for="file">コードファイル（単体コード256KB・静的ファイル1MB・Zip 2MBまで）</label>
-      <input type="file" id="file" accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.zip">
+      <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="ファイルをドラッグ＆ドロップ、またはクリックして選択">
+        <div class="big">🪽</div>
+        <p style="margin:8px 0 2px;font-weight:700">ここにファイルをドラッグ＆ドロップ</p>
+        <p class="muted" style="margin:0">またはクリックして選択（JS / TS / Python / HTML / CSS / JSON / Zip）</p>
+        <p class="muted" id="fileName" style="margin:8px 0 0"></p>
+        <input type="file" id="file" accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.zip">
+      </div>
+      <div class="preview" id="preview" hidden>
+        <label>プレビュー</label>
+        <div id="previewBody"></div>
+      </div>
       <p class="muted">Zipは展開して入口（package.jsonのmain / index.js / server.js / main.py / app.py / index.html等）を自動検出します。Zip内は200ファイル・展開後5MBまで。実行ファイル（.exe等）や .env を含むZipはアップロードできません。</p>
       <p class="muted">またはコードを貼り付け:</p>
       <label for="pasteName">ファイル名</label>
@@ -108,6 +147,7 @@ function runnerPageHtml() {
       <p class="muted" id="limits"></p>
       <div id="list"></div>
       <h2 style="margin-top:16px">ログ <span class="muted" id="logTitle"></span></h2>
+      <div class="row" style="margin-bottom:8px"><button class="sub" id="logCopy" type="button">📋 ログをコピー</button><button class="sub" id="logBottom" type="button">⬇️ 最新へ</button></div>
       <pre class="logs" id="logs">スクリプトを選ぶとログが表示されます。</pre>
     </div>
   </div>
@@ -397,6 +437,90 @@ function runnerPageHtml() {
     }).catch(function () { show(msg2, '通信エラー', false); });
   }
 
+
+  // ---- ドラッグ&ドロップ + プレビュー ----
+  var dropzone = document.getElementById('dropzone');
+  var fileInputEl = document.getElementById('file');
+  function showPreview(file) {
+    var box = document.getElementById('preview');
+    var body = document.getElementById('previewBody');
+    document.getElementById('fileName').textContent = file ? ('選択中: ' + file.name + '（' + Math.max(1, Math.round(file.size / 1024)) + 'KB）') : '';
+    if (!file) { box.hidden = true; body.innerHTML = ''; return; }
+    if (/\.zip$/i.test(file.name)) {
+      box.hidden = false;
+      body.innerHTML = '<p class="muted">📦 Zipプロジェクトです。アップロードすると展開して入口を自動検出します。</p>';
+      return;
+    }
+    file.text().then(function (text) {
+      box.hidden = false;
+      if (/\.html?$/i.test(file.name)) {
+        var frame = document.createElement('iframe');
+        frame.setAttribute('sandbox', 'allow-scripts');
+        frame.title = 'HTMLプレビュー';
+        body.innerHTML = '';
+        body.appendChild(frame);
+        frame.srcdoc = text;
+      } else {
+        var pre = document.createElement('pre');
+        pre.textContent = text.slice(0, 8000) + (text.length > 8000 ? '\\n…（以下省略）' : '');
+        body.innerHTML = '';
+        body.appendChild(pre);
+      }
+    }).catch(function () { box.hidden = true; });
+  }
+  if (dropzone && fileInputEl) {
+    dropzone.onclick = function (ev) { if (ev.target !== fileInputEl) fileInputEl.click(); };
+    dropzone.onkeydown = function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); fileInputEl.click(); } };
+    fileInputEl.onchange = function () { showPreview(fileInputEl.files && fileInputEl.files[0]); };
+    ['dragenter', 'dragover'].forEach(function (name) {
+      dropzone.addEventListener(name, function (ev) { ev.preventDefault(); dropzone.classList.add('drag'); });
+    });
+    ['dragleave', 'drop'].forEach(function (name) {
+      dropzone.addEventListener(name, function (ev) { ev.preventDefault(); dropzone.classList.remove('drag'); });
+    });
+    dropzone.addEventListener('drop', function (ev) {
+      var files = ev.dataTransfer && ev.dataTransfer.files;
+      if (files && files.length) {
+        try { fileInputEl.files = files; } catch (e) { /* 一部ブラウザ対策 */ }
+        showPreview(files[0]);
+        show(msg2, 'ファイルを受け取りました。「アップロード」ボタンで送信できます。', true);
+      }
+    });
+    // ページ全体への誤ドロップで遷移しないようにする
+    ['dragover', 'drop'].forEach(function (name) {
+      document.addEventListener(name, function (ev) { ev.preventDefault(); });
+    });
+  }
+  document.getElementById('pasteCode').addEventListener('input', function () {
+    var name = document.getElementById('pasteName').value.trim();
+    var code = this.value;
+    var box = document.getElementById('preview');
+    var body = document.getElementById('previewBody');
+    if (!code.trim()) { if (!fileInputEl.files.length) box.hidden = true; return; }
+    box.hidden = false;
+    if (/\.html?$/i.test(name)) {
+      var frame = document.createElement('iframe');
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.title = 'HTMLプレビュー';
+      body.innerHTML = '';
+      body.appendChild(frame);
+      frame.srcdoc = code;
+    } else {
+      var pre = document.createElement('pre');
+      pre.textContent = code.slice(0, 8000);
+      body.innerHTML = '';
+      body.appendChild(pre);
+    }
+  });
+  document.getElementById('logCopy').onclick = function () {
+    var text = document.getElementById('logs').textContent;
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(function () { show(msg2, 'ログをコピーしました', true); });
+  };
+  document.getElementById('logBottom').onclick = function () {
+    var pre = document.getElementById('logs');
+    pre.scrollTop = pre.scrollHeight;
+  };
+
   // ---- アップロード ----
   document.getElementById('upload').onclick = function () {
     var fileInput = document.getElementById('file');
@@ -413,7 +537,7 @@ function runnerPageHtml() {
         scriptsData = r.data;
         if (r.data.script) selectedId = r.data.script.id;
         renderScripts();
-        fileInput.value = '';
+        fileInput.value = ''; showPreview(null);
         document.getElementById('pasteCode').value = '';
         show(msg2, '✅ アップロードしました。「起動」ボタンで実行できます。Webアプリ/HTMLは起動後に「Webで開く」から開けます（公開は既定OFF）。', true);
       }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
