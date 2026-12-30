@@ -219,11 +219,15 @@ Discordのコマンドではなく、Webページからも同じ追加ができ�
 
 ### コードランナー専用ページ /runner（v1.11.0〜・オーナー専用）
 
-JavaScript / TypeScript / Python / HTML・CSS・JSON等の静的ファイル / Zipプロジェクトを投げ込んで起動しておける専用ページです（v1.13.0でZip・TypeScript・静的ファイル対応）。ページ内に対応形式一覧が表示されます。ブラウザで `https://あなたのRenderのURL/runner` を開きます。
+JavaScript / TypeScript / Python / PHP / Ruby / Go / React・Vue等のビルドサイト / HTML・CSS・JSON等の静的ファイル / Zipプロジェクトを投げ込んで起動しておける専用ページです（v1.13.0でZip・TypeScript・静的ファイル対応、v1.22.0でビルド対応・PHP/Ruby/Go・サンプルサイト集）。ページ内に対応形式一覧が表示されます。ブラウザで `https://あなたのRenderのURL/runner` を開きます。
 
 - **オーナー認証しないと使えません**。Discord公式OAuthでログインし、オーナーID（`OWNER_ID`）と一致した場合だけ利用できます。サーバー管理者を含むそれ以外のアカウントは一切使えません（画面だけでなくAPI側でもオーナー判定を必須にしています）
-- ファイルのアップロード（単体コード256KB・静的ファイル1MB・Zip 2MBまで・保存50件まで）またはコード貼り付け。対応形式: JavaScript（.js/.mjs/.cjs）、TypeScript（.ts/.mts/.cts/.tsx、Nodeの型除去で実行。Node 22.6以降が必要）、Python（.py）、HTML（.html/.htm）、静的ファイル（.css/.json/.txt/.md/.xml/.svg/.csv） → 「起動」「停止」ボタン、ログ表示（5秒ごとに自動更新）、Bot稼働状況もこのページにまとまっています
+- ファイルのアップロード（単体コード256KB・静的ファイル1MB・Zip 2MBまで・保存50件まで）またはコード貼り付け。対応形式: JavaScript（.js/.mjs/.cjs）、TypeScript（.ts/.mts/.cts/.tsx、Nodeの型除去で実行。Node 22.6以降が必要）、Python（.py）、PHP（.php）、Ruby（.rb）、Go（.go）、HTML（.html/.htm）、静的ファイル（.css/.json/.txt/.md/.xml/.svg/.csv/.toml/.yaml等） → 「起動」「停止」ボタン、ログ表示（5秒ごとに自動更新）、Bot稼働状況もこのページにまとまっています
 - **Zipプロジェクト（.zip）**: 展開してエントリーポイントを自動検出します（package.jsonの`main`/`start` → index.js / server.js / app.js / main.js → index.ts等 → main.py / app.py / server.py → index.html / public/index.html / dist/index.html の順）。複数ファイル構成のWebアプリ（相対パスの静的ファイル参照可）や静的サイト（CSS/JS/画像/JSON等の配信・SPAフォールバック付き）も動きます。Zip内は200ファイル・展開後合計5MB・1ファイル2MBまで。Zip Slip（`../`等の脱出パス）・シンボリックリンク・実行ファイル（.exe/.dll/.sh等）・`.env`・パスワード付き/Zip64はブロックされます。Zip内のJS/TS/Pythonは全ファイル危険操作チェックされます
+- **React/Vue等のビルドサイト（v1.22.0〜）**: `package.json` の依存からフレームワーク（React / Vue / Svelte / Astro / Angular / Next.js / Nuxt / Vite / Parcel / webpack）を検出します。`scripts.build` が既知コマンド（`vite build` / `react-scripts build` / `vue-cli-service build` / `astro build` / `ng build` / `next build` 等。シェル演算子を含む任意コマンドは安全のため実行しません）なら、依存インストール（ビルド対象は devDependencies も含む）→ `npm run build` → 成果物（`dist/` / `build/` / `out/` / `.output/public/`）を静的サイトとして配信、まで自動で進みます。ビルド済み成果物入りZipはそのまま配信されます。ソースを編集すると「要ビルド」に戻ります。Next.js/Nuxtは静的エクスポート（`out/` / `.output/public/`）が出る設定が必要です。アプリ内リンク・fetchは相対パス（`api/...`）にしてください
+- **PHP / Ruby / Go（v1.22.0〜）**: 環境にランタイムがあれば実行できます（一覧と /runner 上部に有無・バージョンが表示されます。`PHP_BIN` / `RUBY_BIN` / `GO_BIN` で場所指定可。RenderのNode環境には通常入っていないため、その場合は⚠️表示になり起動できません）。PHPは内蔵サーバー（`php -S`）でプロジェクトを配信、Ruby/Goは環境変数 `PORT`（と引数）で待ち受けてください。Goは `go run`（モジュール取得はしません。標準ライブラリ中心）。危険操作（子プロセス・ファイル削除・環境変数丸ごと参照等）は他言語と同じくブロックされます
+- **静的サイトの互換性（v1.22.0〜）**: クリーンURL（`/about` → `about.html`）、ディレクトリindex、SPAフォールバック（拡張子なし＋HTML希望時のみ）、カスタム `404.html`、Netlify形式 `_redirects`（内部パスのみ・200書き換え/301等）、`/api/*` はJSON 404、Rangeリクエスト（動画シーク）、ハッシュ付きアセットの長期キャッシュに対応。Webアプリへのプロキシは `X-Forwarded-Prefix` 等を付け、絶対パスリダイレクトを補正し、WebSocket（Upgrade）も中継します
+- **サンプルサイト集（v1.22.0〜）**: /runner の「✨ サンプルサイト集」から、ポートフォリオ／ブロック崩しゲーム／便利ツール（SPA）／API付きサイト（Node）／React+Vite をワンタップで作成して起動できます。作成後はコード編集で書き換えて公開もできます
 - **用途を分けて同時実行（v1.16.0〜）**: アップロード時に「🌐 Webサイト用（公開URL付き）」か「🤖 Bot用・常駐（長時間稼働・公開URLなし）」かを選びます。同時起動枠は別々で、既定で各5件（合計10件）まで同時に動かせます（環境変数 `SCRIPT_MAX_RUNNING_WEB` / `SCRIPT_MAX_RUNNING_BOT` で変更可）。一覧も用途ごとに分かれて表示され、停止中なら後から用途を変更できます。HTML・静的ファイルはWebサイト用のみです
 - **Bot用（常駐）**: 実行時間上限は既定24時間（環境変数 `SCRIPT_BOT_MAX_RUNTIME_MINUTES` で変更可）。「クラッシュしたら自動再起動する」をONにすると、予期しない終了時に待ち時間を延ばしながら最大10回まで自動再起動します（環境変数 `SCRIPT_BOT_MAX_RESTARTS`。手動停止・上限停止では再起動しません。5分以上安定稼働すると回数はリセットされます）
 - **ランタイムバージョン選択（最新〜過去・v1.16.0〜）**: Node.js / Python とも、アップロード時と一覧の設定欄でバージョンを選べます。環境にある実行ファイルを自動検出します（現在のNode、nvm / fnm / Volta / n のフォルダ、pyenv、PATH上の `node` / `node22` / `python3.11` 等。環境変数 `NODE_BINS` / `PYTHON_BINS`（カンマ区切り）や従来の `NODE_BIN` / `PYTHON_BIN` でも追加指定できます）。Node 24/22/20/18/16、Python 3.13〜3.8 のうち未インストールのものは「⚠️未インストール」と表示され、選んだまま起動すると使えるバージョン一覧付きでエラーになります（自動ダウンロードはしません）。TypeScriptは選択したNodeが22.6以降のときだけ実行できます。古いNode（20未満）では権限モデルが使えないため、その旨がログに表示されます
@@ -234,7 +238,7 @@ JavaScript / TypeScript / Python / HTML・CSS・JSON等の静的ファイル / Z
   - `package.json` / `requirements.txt` を編集・置き換えすると「📦 要インストール」表示に戻ります。「📦 インストールして起動」「📦 インストールログ」「インストール中止」も一覧から使えます。起動中はインストールできません（先に停止）
   - 前提ツールが足りない場合（npm/pip/venvが無い、選択バージョン未インストール、`engines.node` / `requires-python` を満たさない）は、一覧とインストールログに理由と対処が表示されます。バージョンはアップロード時・一覧の設定欄で選べます
   - 上限: インストール時間 既定5分（環境変数 `SCRIPT_INSTALL_TIMEOUT_MINUTES`）、インストール後サイズ 既定200MB（`SCRIPT_DEPS_MAX_MB`）、同時インストール 既定1件（`SCRIPT_MAX_INSTALLS`）、パッケージ数 既定100件（`SCRIPT_MAX_DEPS_PACKAGES`）
-- **Webアプリ**: 起動時に空きポートを割り当て、環境変数 `PORT` / `HOST=127.0.0.1`（と引数 JS: `process.argv[2]`、Python: `sys.argv[1]`）で渡します。コードがそのポートでWebサーバーを起動すれば、「Webで開く」ボタン／オーナー用URL `https://あなたのRenderのURL/runner/app/<id>/` で開けます。静的HTML/ファイル/静的サイト（Zip）は起動するだけでそのまま表示・配信されます。アプリ内のリンクは相対パスにしてください（絶対パス `/xxx` はプロキシのプレフィックス外に出てしまいます）。WebSocketは未対応です
+- **Webアプリ**: 起動時に空きポートを割り当て、環境変数 `PORT` / `HOST=127.0.0.1`（と引数 JS: `process.argv[2]`、Python: `sys.argv[1]`）で渡します。コードがそのポートでWebサーバーを起動すれば、「Webで開く」ボタン／オーナー用URL `https://あなたのRenderのURL/runner/app/<id>/` で開けます。静的HTML/ファイル/静的サイト（Zip）は起動するだけでそのまま表示・配信されます。アプリ内のリンクは相対パスにしてください（絶対パス `/xxx` はプロキシのプレフィックス外に出てしまいます）。WebSocketもプロキシで中継します（相対パスで接続してください）
 - **複数ファイルまとめてアップロード（v1.19.0〜）**: ファイル選択・ドラッグ＆ドロップで複数ファイル（main.py＋requirements.txt等）をまとめて選ぶと、1つのプロジェクトとしてアップロードできます（入口自動検出・依存インストール・コード編集もZipと同じ）。合計5MB・200ファイルまで。Zipは混ぜられません（Zip単体でアップロード）。Macで作ったZipの `__MACOSX` 配下・`.DS_Store`・`._*` ファイルは自動で無視して展開します（単一トップフォルダ形式 `Not/main.py` 等もそのまま動きます）
 - **環境変数入力（v1.19.0〜）**: アップロード時に `DISCORD_TOKEN` / `VOICEVOX_URL` を入力欄から渡せます（コードに直書き不要）。値はそのスクリプトの子プロセスにだけ渡され、一覧・APIには名前だけ表示されます。コード側は名前を指定した参照（`os.getenv("DISCORD_TOKEN")` / `process.env.DISCORD_TOKEN`）が使えます。ホスト側の秘密情報は渡しません
 - **読み上げBot（v1.19.0〜・v1.21.0でワンタップ化）**: /runner の「🔊 読み上げBot」で、**Botトークンを貼ってボタンを押すだけ**で、トークンの形式チェック＋Discord APIでの確認 → 作成（discord.py[voice]＋gTTS＋aiohttp）→ 依存の自動インストール → 自動起動まで進み、必要な権限付きの**招待リンク**も表示されます。トークンは環境変数 `DISCORD_TOKEN` で渡し、コードには直書きしません。間違ったトークン・Client Secret・ユーザートークンは作成前に分かりやすくエラー表示されます。同じトークンで再度押すと作り直さず既存の読み上げBotを起動します
@@ -344,8 +348,10 @@ discord-auth-bot/
 │   ├── auth-role.js    認証ロールの自動セットアップ（未設定なら自動作成、削除済みなら作り直し）
 │   ├── http-server.js  認証ページ（/auth）とコード発行API（/api/issue）、ヘルスチェック
 │   ├── admin.js        管理ページ（/admin・オーナー/サーバー管理者、/計追加・Bot経由メッセージ送信・メッセージログ/リプライ返信・参加サーバー一覧（オーナー専用）・メンテナンス・稼働状況）
-│   ├── runner.js       コードランナー専用ページ（/runner・オーナー専用ログイン、JS/TS/Python/静的ファイル/Zipのアップロード/起動/停止/ログ・対応形式一覧・Web公開切替）
-│   ├── scripts.js      アップロードコードの隔離実行（JS/TS/Python/静的ファイル/Zipプロジェクト展開・入口自動検出・Webアプリのプロキシと公開URL・別プロセス・秘密情報なし・時間/メモリ上限・危険操作ブロック）
+│   ├── runner.js       コードランナー専用ページ（/runner・オーナー専用ログイン、JS/TS/Python/PHP/Ruby/Go/静的ファイル/Zipのアップロード/起動/停止/ログ・対応形式一覧・サンプルサイト集・Web公開切替）
+│   ├── sample-sites.js サンプルサイト集（ポートフォリオ/ゲーム/ツール/API付き/React+Vite）
+│   ├── scripts.js      アップロードコードの隔離実行（JS/TS/Python/PHP/Ruby/Go/静的ファイル/Zipプロジェクト展開・入口/フレームワーク自動検出・npm run build・Webアプリのプロキシ（WebSocket含む）と公開URL・別プロセス・秘密情報なし・時間/メモリ上限・危険操作ブロック）
+│   ├── tts-bot.js      読み上げBot（トークンを貼るだけ作成）
 │   ├── stats.js        Bot稼働状況の統計（認証成功/失敗数・エラー履歴・起動時刻）
 │   ├── maintenance.js  メンテナンスモード（カテゴリ別の一時停止）
 │   ├── raid.js         嵐（レイド）対策（参加ラッシュ・新規垢・スパム検知）
