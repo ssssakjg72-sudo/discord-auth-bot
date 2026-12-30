@@ -57,6 +57,15 @@ const { spawn, spawnSync } = require('child_process');
  * - 自動停止: 実行時間上限（既定60分）・メモリ上限・
  *   ログは直近分だけ保持し、出力が多すぎる場合は停止する
  *
+ * ピング確認・途中変更:
+ * - 実行中WebアプリはHTTP応答時間、Bot用はプロセス稼働状態と
+ *   最終ログ時刻を表示する（手動ピングボタン付き。Webは自動でも定期確認）
+ * - アップロード済みファイルは新しいファイルで置き換えできる（ID・用途・
+ *   公開設定・URLはそのまま）。ブラウザ上のエディタでコードだけを
+ *   編集して保存もできる（Zip内ファイルも選択して編集可）
+ * - 置換・編集は起動中でも保存でき、再起動で反映される
+ *   （検証に失敗した場合は元のファイルを壊さない）
+ *
  * 注意: ネットワーク通信までは制限できない。信頼できるコードだけ実行すること。
  * 公開ONにしたWebアプリは誰でもアクセスできるので、個人情報や
  * 管理機能を含むものは公開しないこと。
@@ -841,6 +850,7 @@ function runtimeSelectionOf(script) {
 }
 
 function pushLog(entry, text) {
+  entry.lastLogAt = Date.now();
   for (const line of String(text).split(/\r?\n/)) {
     if (!line && entry.logs.length && entry.logs[entry.logs.length - 1] === '') continue;
     entry.logs.push(line.slice(0, 1000));
@@ -889,6 +899,12 @@ function publicScript(script) {
     uploadedAt: script.uploadedAt,
     running: Boolean(run),
     startedAt: run ? new Date(run.startedAt).toISOString() : null,
+    updatedAt: script.updatedAt || null,
+    // ピング確認: WebはHTTP応答時間、Botは稼働状態＋最終ログ時刻
+    ping: run && run.ping ? run.ping : null,
+    lastLogAt: run && run.lastLogAt ? new Date(run.lastLogAt).toISOString() : null,
+    uptimeMs: run ? Date.now() - run.startedAt : null,
+    needsRestart: Boolean(run && run.needsRestart),
     // Webアプリとして開けるURL（オーナー用・Webサイト用のみ）。起動中のみ
     appUrl: run && kind === 'web' ? `/runner/app/${script.id}/` : null,
     port: run ? run.port : null,
@@ -902,6 +918,15 @@ function publicScript(script) {
 }
 
 function listScripts() {
+  // 実行中Webアプリのピングが古ければ裏側で更新する（一覧表示は待たせない）
+  for (const script of scripts) {
+    const run = running.get(script.id);
+    if (!run || scriptKind(script) !== 'web' || run.static || !run.child) continue;
+    const checkedAt = run.ping && run.ping.checkedAt ? Date.parse(run.ping.checkedAt) : 0;
+    if (Date.now() - checkedAt > 15000 && !run.pingInFlight) {
+      pingScript(script.id).catch(() => { /* 次回に再試行 */ });
+    }
+  }
   const py = pythonInfo();
   return {
     scripts: scripts.map(publicScript),
@@ -933,64 +958,29 @@ function listScripts() {
 }
 
 /**
- * アップロードを受け付ける。成功したら {ok:true, script}、
- * 失敗したら {ok:false, error} を返す。
+ * アップロード／置き換え共通の検証。成功したら commit(target) で
+ * ファイルを書き込める形を返す（検証に失敗したら何も書き込まないので、
+ * 置き換え時に元のファイルが壊れない）。
  * Zipは contentBase64（バイナリ）で受け取る。
  */
-function uploadScript(name, content, contentBase64, options) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const kind = opts.kind === 'bot' ? 'bot' : 'web';
-  const nodeVersion = normalizeRuntimeSelection('node', opts.nodeVersion);
-  const pythonVersion = normalizeRuntimeSelection('python', opts.pythonVersion);
-  if (!nodeVersion || !pythonVersion) {
-    return { ok: false, error: 'ランタイムバージョンの指定が正しくありません（例: auto / node-22 / python-3.11）' };
-  }
-  const fileName = String(name || '').trim();
-  const info = typeOfName(fileName);
-  if (!info || fileName.length > 100 || /[/\\]/.test(fileName)) {
-    return {
-      ok: false,
-      error: '対応形式は JavaScript（.js/.mjs/.cjs）/ TypeScript（.ts/.mts/.cts/.tsx）'
-        + ' / Python（.py）/ HTML・CSS・JSON等の静的ファイル / Zipプロジェクト（.zip）です',
-    };
-  }
-  if (scripts.length >= MAX_SCRIPTS) {
-    return { ok: false, error: `保存できるのは${MAX_SCRIPTS}件までです。不要なファイルを削除してください` };
-  }
-  ensureDirs();
-  const id = crypto.randomBytes(8).toString('hex');
-  const script = {
-    id,
-    name: fileName,
-    type: info.type,
-    ext: info.ext,
-    kind,
-    nodeVersion,
-    pythonVersion,
-    autoRestart: kind === 'bot' && Boolean(opts.autoRestart),
-    size: 0,
-    uploadedAt: new Date().toISOString(),
-    public: false, // 既定は非公開（オーナーのみ）
-    lastLogs: [],
-    lastExit: null,
-  };
+function prepareContent(fileName, info, content, contentBase64, kind, nodeVersion, pythonVersion) {
   // 静的HTML/ファイルはWebサイト用のみ（Bot用にはできない）
   if (kind === 'bot' && (info.type === 'html' || info.type === 'static')) {
-    return { ok: false, error: 'HTML・静的ファイルはWebサイト用のみです。Bot用にはJS/TS/Python/Zipコードを選んでください' };
+    return { error: 'HTML・静的ファイルはWebサイト用のみです。Bot用にはJS/TS/Python/Zipコードを選んでください' };
   }
 
   if (info.type === 'zip') {
     const buffer = Buffer.from(String(contentBase64 || ''), 'base64');
-    if (!buffer.length) return { ok: false, error: 'Zipファイルが空です' };
+    if (!buffer.length) return { error: 'Zipファイルが空です' };
     if (buffer.length > MAX_ZIP_BYTES) {
-      return { ok: false, error: `Zipファイルが大きすぎます（上限 ${Math.round(MAX_ZIP_BYTES / 1024 / 1024)}MB）` };
+      return { error: `Zipファイルが大きすぎます（上限 ${Math.round(MAX_ZIP_BYTES / 1024 / 1024)}MB）` };
     }
     const parsed = parseZip(buffer);
-    if (parsed.error) return { ok: false, error: parsed.error };
+    if (parsed.error) return { error: parsed.error };
     const detected = detectZipEntry(parsed.files);
-    if (detected.error) return { ok: false, error: detected.error };
+    if (detected.error) return { error: detected.error };
     if (kind === 'bot' && detected.entryType === 'html') {
-      return { ok: false, error: '入口がHTMLの静的サイトはWebサイト用のみです。Bot用にはJS/TS/Pythonが入口のZipを選んでください' };
+      return { error: '入口がHTMLの静的サイトはWebサイト用のみです。Bot用にはJS/TS/Pythonが入口のZipを選んでください' };
     }
     // Zip内のコードファイルは全部危険チェックする
     for (const file of parsed.files) {
@@ -999,7 +989,6 @@ function uploadScript(name, content, contentBase64, options) {
       const dangerous = scanDangerous(file.data.toString('utf8'), fileInfo.type);
       if (dangerous.length > 0) {
         return {
-          ok: false,
           error: `危険な操作が含まれているためアップロードできません（${file.name}）: ${dangerous.join('、')}`,
           dangerous,
         };
@@ -1013,65 +1002,158 @@ function uploadScript(name, content, contentBase64, options) {
       const syntaxError = checkJsSyntax(
         entryFile.data.toString('utf8'), path.posix.extname(detected.entry).toLowerCase(), nodeVersion,
       );
-      if (syntaxError) return { ok: false, error: syntaxError };
+      if (syntaxError) return { error: syntaxError };
     } else if (entryFile && detected.entryType === 'python') {
       const syntaxError = checkPythonSyntax(entryFile.data.toString('utf8'), pythonVersion);
-      if (syntaxError) return { ok: false, error: syntaxError };
+      if (syntaxError) return { error: syntaxError };
     }
-    // 展開（パスはparseZipで検証済み。念のため展開先配下か再確認する）
-    const destBase = projectPath(id);
-    fs.mkdirSync(destBase, { recursive: true });
-    try {
-      for (const file of parsed.files) {
-        const dest = path.join(destBase, file.name);
-        if (!dest.startsWith(destBase + path.sep)) {
-          throw new Error(`不正なパスです: ${file.name}`);
+    return {
+      size: parsed.totalBytes,
+      root: detected.root,
+      entry: detected.entry,
+      entryType: detected.entryType,
+      fileCount: parsed.files.length,
+      commit(target) {
+        // 一時フォルダへ展開してから入れ替える（失敗時は元のまま）
+        ensureDirs();
+        const destBase = projectPath(target.id);
+        const tmpBase = path.join(FILES_DIR, `.tmp-${crypto.randomBytes(6).toString('hex')}`);
+        fs.mkdirSync(tmpBase, { recursive: true });
+        try {
+          for (const file of parsed.files) {
+            const dest = path.join(tmpBase, file.name);
+            if (!dest.startsWith(tmpBase + path.sep)) {
+              throw new Error(`不正なパスです: ${file.name}`);
+            }
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(dest, file.data);
+          }
+          const backup = `${destBase}.bak-${crypto.randomBytes(4).toString('hex')}`;
+          const hadDest = fs.existsSync(destBase);
+          if (hadDest) fs.renameSync(destBase, backup);
+          try {
+            fs.renameSync(tmpBase, destBase);
+          } catch (err) {
+            if (hadDest) fs.renameSync(backup, destBase);
+            throw err;
+          }
+          if (hadDest) fs.rmSync(backup, { recursive: true, force: true });
+        } catch (err) {
+          try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* 無視 */ }
+          throw new Error(`Zipを展開できませんでした: ${err.message}`);
         }
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, file.data);
-      }
-    } catch (err) {
-      try { fs.rmSync(destBase, { recursive: true, force: true }); } catch { /* 無視 */ }
-      return { ok: false, error: `Zipを展開できませんでした: ${err.message}` };
-    }
-    script.size = parsed.totalBytes;
-    script.root = detected.root;
-    script.entry = detected.entry;
-    script.entryType = detected.entryType;
-    script.fileCount = parsed.files.length;
-  } else {
-    const body = String(content ?? '');
-    const bytes = Buffer.byteLength(body, 'utf8');
-    if (bytes === 0) return { ok: false, error: 'ファイルが空です' };
-    const limit = (info.type === 'html' || info.type === 'static')
-      ? MAX_STATIC_BYTES : MAX_SCRIPT_BYTES;
-    if (bytes > limit) {
-      return { ok: false, error: `ファイルが大きすぎます（上限 ${Math.round(limit / 1024)}KB）` };
-    }
-    // 構文チェック（実行はしない）
-    if (info.type === 'javascript' || info.type === 'typescript') {
-      const syntaxError = checkJsSyntax(body, info.ext, nodeVersion);
-      if (syntaxError) return { ok: false, error: syntaxError };
-    } else if (info.type === 'python') {
-      const syntaxError = checkPythonSyntax(body, pythonVersion);
-      if (syntaxError) return { ok: false, error: syntaxError };
-    } else if (info.ext === '.json') {
-      try { JSON.parse(body); } catch (err) {
-        return { ok: false, error: `JSONの形式エラーがあります: ${err.message}` };
-      }
-    }
-    const dangerous = scanDangerous(body, info.type);
-    if (dangerous.length > 0) {
-      return {
-        ok: false,
-        error: `危険な操作が含まれているためアップロードできません: ${dangerous.join('、')}`,
-        dangerous,
-      };
-    }
-    script.size = bytes;
-    fs.writeFileSync(scriptPath(script), body, 'utf8');
+      },
+    };
   }
 
+  const body = String(content ?? '');
+  const bytes = Buffer.byteLength(body, 'utf8');
+  if (bytes === 0) return { error: 'ファイルが空です' };
+  const limit = (info.type === 'html' || info.type === 'static')
+    ? MAX_STATIC_BYTES : MAX_SCRIPT_BYTES;
+  if (bytes > limit) {
+    return { error: `ファイルが大きすぎます（上限 ${Math.round(limit / 1024)}KB）` };
+  }
+  // 構文チェック（実行はしない）
+  if (info.type === 'javascript' || info.type === 'typescript') {
+    const syntaxError = checkJsSyntax(body, info.ext, nodeVersion);
+    if (syntaxError) return { error: syntaxError };
+  } else if (info.type === 'python') {
+    const syntaxError = checkPythonSyntax(body, pythonVersion);
+    if (syntaxError) return { error: syntaxError };
+  } else if (info.ext === '.json') {
+    try { JSON.parse(body); } catch (err) {
+      return { error: `JSONの形式エラーがあります: ${err.message}` };
+    }
+  }
+  const dangerous = scanDangerous(body, info.type);
+  if (dangerous.length > 0) {
+    return {
+      error: `危険な操作が含まれているためアップロードできません: ${dangerous.join('、')}`,
+      dangerous,
+    };
+  }
+  return {
+    size: bytes,
+    commit(target) {
+      ensureDirs();
+      const dest = scriptPath(target);
+      const tmp = `${dest}.tmp-${crypto.randomBytes(4).toString('hex')}`;
+      fs.writeFileSync(tmp, body, 'utf8');
+      fs.renameSync(tmp, dest);
+    },
+  };
+}
+
+function validateUploadName(name) {
+  const fileName = String(name || '').trim();
+  const info = typeOfName(fileName);
+  if (!info || fileName.length > 100 || /[/\\]/.test(fileName)) {
+    return {
+      error: '対応形式は JavaScript（.js/.mjs/.cjs）/ TypeScript（.ts/.mts/.cts/.tsx）'
+        + ' / Python（.py）/ HTML・CSS・JSON等の静的ファイル / Zipプロジェクト（.zip）です',
+    };
+  }
+  return { fileName, info };
+}
+
+function effectiveTypeOf(script) {
+  return script.type === 'zip' ? script.entryType : script.type;
+}
+
+function isStaticType(type) {
+  return type === 'html' || type === 'static';
+}
+
+/**
+ * アップロードを受け付ける。成功したら {ok:true, script}、
+ * 失敗したら {ok:false, error} を返す。
+ */
+function uploadScript(name, content, contentBase64, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const kind = opts.kind === 'bot' ? 'bot' : 'web';
+  const nodeVersion = normalizeRuntimeSelection('node', opts.nodeVersion);
+  const pythonVersion = normalizeRuntimeSelection('python', opts.pythonVersion);
+  if (!nodeVersion || !pythonVersion) {
+    return { ok: false, error: 'ランタイムバージョンの指定が正しくありません（例: auto / node-22 / python-3.11）' };
+  }
+  const { fileName, info, error: nameError } = validateUploadName(name);
+  if (nameError) return { ok: false, error: nameError };
+  if (scripts.length >= MAX_SCRIPTS) {
+    return { ok: false, error: `保存できるのは${MAX_SCRIPTS}件までです。不要なファイルを削除してください` };
+  }
+  const prepared = prepareContent(
+    fileName, info, content, contentBase64, kind, nodeVersion, pythonVersion,
+  );
+  if (prepared.error) return { ok: false, error: prepared.error, dangerous: prepared.dangerous };
+
+  ensureDirs();
+  const id = crypto.randomBytes(8).toString('hex');
+  const script = {
+    id,
+    name: fileName,
+    type: info.type,
+    ext: info.ext,
+    kind,
+    nodeVersion,
+    pythonVersion,
+    autoRestart: kind === 'bot' && Boolean(opts.autoRestart),
+    size: prepared.size,
+    root: prepared.root,
+    entry: prepared.entry,
+    entryType: prepared.entryType,
+    fileCount: prepared.fileCount,
+    uploadedAt: new Date().toISOString(),
+    updatedAt: null,
+    public: false, // 既定は非公開（オーナーのみ）
+    lastLogs: [],
+    lastExit: null,
+  };
+  try {
+    prepared.commit(script);
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
   fs.mkdirSync(workPath(id), { recursive: true });
   scripts.push(script);
   try {
@@ -1080,6 +1162,346 @@ function uploadScript(name, content, contentBase64, options) {
     console.warn('スクリプト一覧の保存に失敗しました:', err.message);
   }
   return { ok: true, script: publicScript(script) };
+}
+
+/**
+ * アップロード済みファイルを新しいファイルで置き換える（途中で変更）。
+ * ID・用途・ランタイム設定・公開設定・URLはそのまま引き継ぐ。
+ * 起動中でも保存でき、再起動で反映される。検証に失敗したら元のまま。
+ */
+function replaceScript(id, name, content, contentBase64) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  const { fileName, info, error: nameError } = validateUploadName(name);
+  if (nameError) return { ok: false, error: nameError };
+  const kind = scriptKind(script);
+  const prepared = prepareContent(
+    fileName, info, content, contentBase64, kind,
+    script.nodeVersion || 'auto', script.pythonVersion || 'auto',
+  );
+  if (prepared.error) return { ok: false, error: prepared.error, dangerous: prepared.dangerous };
+
+  const old = { type: script.type, ext: script.ext, effective: effectiveTypeOf(script) };
+  try {
+    prepared.commit({ id: script.id, ext: info.ext });
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+  // 種類が変わった場合は古い保存ファイルを片付ける
+  if (old.type === 'zip' && info.type !== 'zip') {
+    try { fs.rmSync(projectPath(script.id), { recursive: true, force: true }); } catch { /* 無視 */ }
+  } else if (old.type !== 'zip' && (info.type === 'zip' || old.ext !== info.ext)) {
+    try { fs.unlinkSync(scriptPath({ id: script.id, ext: old.ext })); } catch { /* 無視 */ }
+  }
+  script.name = fileName;
+  script.type = info.type;
+  script.ext = info.ext;
+  script.size = prepared.size;
+  script.root = prepared.root;
+  script.entry = prepared.entry;
+  script.entryType = prepared.entryType;
+  script.fileCount = prepared.fileCount;
+  script.updatedAt = new Date().toISOString();
+  const run = running.get(script.id);
+  let note = '';
+  if (run) {
+    run.ping = null;
+    if (isStaticType(old.effective) !== isStaticType(effectiveTypeOf(script))) {
+      // 静的⇔プロセスの切替は再起動まで配信を止める（ソース漏れ防止）
+      run.needsRestart = true;
+      note = '種類が変わったため、再起動するまでWeb表示は一時停止します。「再起動」を押してください';
+    } else if (!run.static) {
+      run.needsRestart = true;
+      note = '起動中のため、再起動で新しいファイルが反映されます';
+    } else {
+      note = '静的ファイルのため表示にすぐ反映されます';
+    }
+    pushLog(run, `[runner] ファイルを置き換えました: ${fileName}（${note}）`);
+  }
+  try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+  console.log(`スクリプト置換: ${fileName} (${script.id})`);
+  return {
+    ok: true,
+    message: `「${fileName}」に置き換えました（ID・URL・設定はそのまま）${note ? `。${note}` : ''}`,
+    script: publicScript(script),
+  };
+}
+
+// ---------- コード編集（ブラウザ上エディタ） ----------
+
+const EDITABLE_EXTS = new Set(Object.keys(TYPES).filter((ext) => ext !== '.zip'));
+
+/** Zipプロジェクト内の編集可能ファイル一覧（ルートからの相対パス） */
+function listEditableFiles(script) {
+  const base = projectRootPath(script);
+  const files = [];
+  const walk = (dir, rel) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (files.length >= MAX_ZIP_FILES) return;
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (entry.name !== 'node_modules') walk(path.join(dir, entry.name), relPath);
+      } else if (entry.isFile() && EDITABLE_EXTS.has(path.extname(entry.name).toLowerCase())) {
+        let size = 0;
+        try { size = fs.statSync(path.join(dir, entry.name)).size; } catch { /* 無視 */ }
+        files.push({ path: relPath, size });
+      }
+    }
+  };
+  walk(base, '');
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return files;
+}
+
+/** 編集対象ファイルの実パスを検証して返す。問題があれば {error} */
+function resolveEditablePath(script, filePath) {
+  if (script.type !== 'zip') {
+    return { absPath: scriptPath(script), relPath: script.name, ext: script.ext };
+  }
+  const relPath = String(filePath || script.entry || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!relPath || relPath.split('/').some((seg) => seg === '..' || seg === '')) {
+    return { error: 'ファイルパスが正しくありません' };
+  }
+  const ext = path.posix.extname(relPath).toLowerCase();
+  if (!EDITABLE_EXTS.has(ext)) {
+    return { error: 'このファイルはエディタで編集できません（コード・HTML・テキスト系のみ）' };
+  }
+  const base = path.resolve(projectRootPath(script));
+  const absPath = path.resolve(path.join(base, relPath));
+  if (!absPath.startsWith(base + path.sep)) return { error: 'ファイルパスが正しくありません' };
+  return { absPath, relPath, ext };
+}
+
+/** エディタ用にコードを取得する（Zipはファイル一覧付き） */
+function getScriptCode(id, filePath) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  const files = script.type === 'zip'
+    ? listEditableFiles(script)
+    : [{ path: script.name, size: script.size }];
+  const target = resolveEditablePath(script, filePath);
+  if (target.error) return { ok: false, error: target.error };
+  let content;
+  try {
+    const stat = fs.statSync(target.absPath);
+    if (stat.size > MAX_STATIC_BYTES) {
+      return { ok: false, error: 'このファイルは大きすぎてエディタで開けません（上限1MB）' };
+    }
+    content = fs.readFileSync(target.absPath, 'utf8');
+  } catch {
+    return { ok: false, error: 'ファイルが見つかりませんでした。再アップロードしてください' };
+  }
+  return {
+    ok: true,
+    code: {
+      id: script.id,
+      name: script.name,
+      path: target.relPath,
+      entry: script.entry || null,
+      files,
+      content,
+    },
+    script: publicScript(script),
+  };
+}
+
+/**
+ * コードだけを編集して保存する。起動中でも保存でき、再起動で反映される
+ * （静的ファイルは表示にすぐ反映）。危険チェック・構文チェックは
+ * アップロード時と同じものをかける。
+ */
+function updateScriptCode(id, filePath, content) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  const target = resolveEditablePath(script, filePath);
+  if (target.error) return { ok: false, error: target.error };
+  const info = typeOfName(target.relPath);
+  if (!info) return { ok: false, error: 'このファイルはエディタで編集できません' };
+  const body = String(content ?? '');
+  const bytes = Buffer.byteLength(body, 'utf8');
+  const limit = isStaticType(info.type) ? MAX_STATIC_BYTES : MAX_SCRIPT_BYTES;
+  if (bytes > limit) {
+    return { ok: false, error: `コードが大きすぎます（上限 ${Math.round(limit / 1024)}KB）` };
+  }
+  if (info.type === 'javascript' || info.type === 'typescript') {
+    const syntaxError = checkJsSyntax(body, info.ext, script.nodeVersion || 'auto');
+    if (syntaxError) return { ok: false, error: syntaxError };
+  } else if (info.type === 'python') {
+    const syntaxError = checkPythonSyntax(body, script.pythonVersion || 'auto');
+    if (syntaxError) return { ok: false, error: syntaxError };
+  } else if (info.ext === '.json') {
+    try { JSON.parse(body); } catch (err) {
+      return { ok: false, error: `JSONの形式エラーがあります: ${err.message}` };
+    }
+  }
+  const dangerous = scanDangerous(body, info.type);
+  if (dangerous.length > 0) {
+    return {
+      ok: false,
+      error: `危険な操作が含まれているため保存できません: ${dangerous.join('、')}`,
+      dangerous,
+    };
+  }
+  let oldSize = 0;
+  try { oldSize = fs.statSync(target.absPath).size; } catch { /* 新規扱い */ }
+  const tmp = `${target.absPath}.tmp-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, body, 'utf8');
+    fs.renameSync(tmp, target.absPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* 無視 */ }
+    return { ok: false, error: `保存できませんでした: ${err.message}` };
+  }
+  script.size = Math.max(0, (script.size || 0) + bytes - oldSize);
+  script.updatedAt = new Date().toISOString();
+  const run = running.get(script.id);
+  let note = '';
+  if (run && !run.static) {
+    run.needsRestart = true;
+    run.ping = null;
+    note = '起動中のため、再起動で新しいコードが反映されます';
+    pushLog(run, `[runner] コードを編集しました: ${target.relPath}（再起動で反映されます）`);
+  } else if (run) {
+    note = '静的ファイルのため表示にすぐ反映されます';
+  }
+  try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+  console.log(`スクリプト編集: ${script.name} (${script.id}) ${target.relPath}`);
+  return {
+    ok: true,
+    message: `「${target.relPath}」を保存しました${note ? `。${note}` : ''}`,
+    code: { id: script.id, name: script.name, path: target.relPath, content: body },
+    script: publicScript(script),
+  };
+}
+
+// ---------- ピング確認・再起動 ----------
+
+/**
+ * ピング確認。WebアプリはHTTP応答時間、静的ファイルは表示可否、
+ * Bot用はプロセス稼働状態と最終ログ時刻を返す。
+ */
+async function pingScript(id) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  const entry = running.get(script.id);
+  const checkedAt = new Date().toISOString();
+  if (!entry) {
+    return {
+      ok: true,
+      ping: { status: 'stopped', ms: null, checkedAt, message: '停止中です' },
+      message: `「${script.name}」は停止中です`,
+      script: publicScript(script),
+    };
+  }
+  if (entry.pingInFlight) {
+    return { ok: true, ping: entry.ping || null, message: 'ピング確認中です', script: publicScript(script) };
+  }
+  entry.pingInFlight = true;
+  try {
+    let ping;
+    if (entry.static) {
+      const started = Date.now();
+      const filePath = script.type === 'zip'
+        ? path.join(projectRootPath(script), script.entry || 'index.html')
+        : scriptPath(script);
+      const exists = fs.existsSync(filePath);
+      ping = {
+        status: exists ? 'ok' : 'error',
+        ms: Date.now() - started,
+        httpStatus: exists ? 200 : null,
+        checkedAt,
+        message: exists ? '静的ファイルを表示できます' : 'ファイルが見つかりません',
+      };
+    } else if (scriptKind(script) === 'bot') {
+      let alive = false;
+      if (entry.child && entry.child.pid) {
+        try { process.kill(entry.child.pid, 0); alive = true; } catch { alive = false; }
+      }
+      ping = {
+        status: alive ? 'ok' : (entry.restartTimer ? 'restarting' : 'error'),
+        ms: null,
+        checkedAt,
+        uptimeMs: Date.now() - entry.startedAt,
+        lastLogAt: entry.lastLogAt ? new Date(entry.lastLogAt).toISOString() : null,
+        restartCount: entry.restartCount || 0,
+        message: alive
+          ? 'Botプロセス稼働中'
+          : (entry.restartTimer ? '自動再起動待ちです' : 'Botプロセスが見つかりません'),
+      };
+    } else if (!entry.child || !entry.port) {
+      ping = {
+        status: entry.restartTimer ? 'restarting' : 'error',
+        ms: null,
+        checkedAt,
+        message: entry.restartTimer ? '再起動待ちです' : 'プロセスが起動していません',
+      };
+    } else {
+      ping = await new Promise((resolve) => {
+        const started = Date.now();
+        const req = http.get({
+          host: '127.0.0.1', port: entry.port, path: '/', timeout: 3000,
+        }, (res) => {
+          res.resume();
+          res.on('end', () => resolve({
+            status: 'ok',
+            ms: Date.now() - started,
+            httpStatus: res.statusCode,
+            checkedAt,
+            message: `HTTP ${res.statusCode} で応答しました`,
+          }));
+          res.on('error', () => resolve({
+            status: 'error', ms: Date.now() - started, checkedAt,
+            message: '応答の読み取りに失敗しました',
+          }));
+        });
+        req.on('timeout', () => req.destroy(new Error('timeout')));
+        req.on('error', (err) => resolve({
+          status: 'no-response',
+          ms: Date.now() - started,
+          checkedAt,
+          message: err.message === 'timeout'
+            ? '3秒以内に応答がありませんでした（処理が重いか、PORTで待ち受けていない可能性があります）'
+            : 'Webサーバーが応答しません（環境変数 PORT で待ち受けているか、ログを確認してください）',
+        }));
+      });
+    }
+    entry.ping = ping;
+    const summary = ping.ms != null
+      ? `🏓 ${ping.ms}ms（${ping.message}）`
+      : `🏓 ${ping.message}${ping.lastLogAt ? ` ／ 最終ログ ${new Date(ping.lastLogAt).toLocaleTimeString('ja-JP')}` : ''}`;
+    return { ok: true, ping, message: `「${script.name}」${summary}`, script: publicScript(script) };
+  } finally {
+    entry.pingInFlight = false;
+  }
+}
+
+/** 再起動（停止→起動）。編集・置き換えの反映に使う。停止中ならそのまま起動 */
+async function restartScript(id) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  if (!running.has(script.id)) {
+    const started = await runScript(script.id);
+    if (!started.ok) return started;
+    return { ok: true, message: `「${script.name}」を起動しました`, script: started.script };
+  }
+  const stopped = stopScript(script.id);
+  if (!stopped.ok) return stopped;
+  const entry = running.get(script.id);
+  if (entry) entry.stopReason = '再起動のため停止しました';
+  const deadline = Date.now() + 8000;
+  while (running.has(script.id) && Date.now() < deadline) {
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+  }
+  if (running.has(script.id)) {
+    return { ok: false, error: '停止に時間がかかっています。少し待ってから「起動」を押してください' };
+  }
+  const started = await runScript(script.id);
+  if (!started.ok) {
+    return { ok: false, error: `再起動できませんでした: ${started.error}`, script: publicScript(script) };
+  }
+  return { ok: true, message: `「${script.name}」を再起動しました（編集・置き換えが反映されています）`, script: started.script };
 }
 
 /** 空きポートを1つ確保する（確保直後に閉じるので競合の可能性はわずかにある） */
@@ -1248,6 +1670,8 @@ async function spawnInto(script, entry) {
   entry.child = child;
   entry.port = port;
   entry.spawnedAt = Date.now();
+  entry.needsRestart = false; // 起動時点で最新のファイルが反映される
+  entry.ping = null;
   pushLog(entry, `[runner] ${entry.restartCount > 0 ? `再起動しました（${entry.restartCount}回目）` : '起動しました'}: ${script.name}`
     + `${isZip ? `（入口: ${script.entry}・${script.fileCount}ファイル）` : ''}`
     + `（${kind === 'bot' ? '🤖 Bot用・常駐' : '🌐 Webサイト用'}・自動停止まで最大${Math.round(limitMs / 60000)}分・${note}`
@@ -1337,6 +1761,7 @@ async function runScript(id) {
     deadlineAt: Date.now() + kindRuntimeMs(kind),
     logs: [], logChars: 0, outputBytes: 0,
     timer: null, restartTimer: null, restartCount: 0, stopReason: null,
+    ping: null, pingInFlight: false, lastLogAt: null, needsRestart: false,
   };
   running.set(script.id, entry);
 
@@ -1545,6 +1970,12 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
     return true;
   }
 
+  // 静的⇔プロセスの種類変更後は、再起動まで配信を止める（ソース漏れ防止）
+  if (entry.needsRestart && entry.static !== isStaticType(effectiveTypeOf(script))) {
+    sendAppHtml(res, 503, '更新中です', 'ファイルが更新されました。/runner で「再起動」を押すと表示されます。');
+    return true;
+  }
+
   const cleanSub = subPath && subPath !== '/' ? subPath : '/';
 
   // 静的ファイル / 静的サイト（Zip）
@@ -1710,6 +2141,11 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
 module.exports = {
   listScripts,
   uploadScript,
+  replaceScript,
+  getScriptCode,
+  updateScriptCode,
+  pingScript,
+  restartScript,
   runScript,
   stopScript,
   configureScript,

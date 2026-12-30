@@ -161,6 +161,22 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <div class="row" style="margin-bottom:8px"><button class="sub" id="logCopy" type="button">📋 ログをコピー</button><button class="sub" id="logBottom" type="button">⬇️ 最新へ</button></div>
       <pre class="logs" id="logs">スクリプトを選ぶとログが表示されます。</pre>
     </div>
+
+    <div class="card" id="editorCard" hidden>
+      <div class="row"><h2 class="grow" style="margin:0">✏️ コード編集 <span class="muted" id="editorTitle"></span></h2>
+      <button class="sub" id="editorClose" type="button">閉じる</button></div>
+      <p class="muted">ブラウザ上でコードだけを変更して保存できます。起動中でも保存でき、再起動で反映されます（静的ファイルは表示にすぐ反映）。危険な操作を含むコードは保存できません。</p>
+      <label for="editorFile">編集するファイル（Zipプロジェクトは中のファイルを選べます）</label>
+      <select id="editorFile"></select>
+      <label for="editorCode">コード</label>
+      <textarea id="editorCode" spellcheck="false" style="min-height:320px"></textarea>
+      <p class="row">
+        <button id="editorSave" type="button">保存する</button>
+        <button class="start" id="editorSaveRestart" type="button">保存して再起動</button>
+      </p>
+      <p id="editorMsg"></p>
+    </div>
+    <input type="file" id="replaceFile" hidden accept=".js,.mjs,.cjs,.ts,.mts,.cts,.tsx,.py,.html,.htm,.css,.json,.txt,.md,.xml,.svg,.csv,.zip">
   </div>
 </div>
 <script>
@@ -170,6 +186,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   var msg2 = document.getElementById('msg2');
   var selectedId = null;
   var scriptsData = null;
+  var replaceTargetId = null;
+  var editorId = null;
+  var editorDirty = false;
 
   function show(el, text, ok) {
     el.textContent = text || '';
@@ -375,6 +394,22 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       list.innerHTML = '<p class="muted">まだファイルがありません。上のフォームからアップロードしてください。</p>';
       return;
     }
+    function pingHtml(s) {
+      if (!s.running) return '';
+      var parts = [];
+      if (s.ping) {
+        if (s.ping.ms != null) parts.push('🏓 ' + s.ping.ms + 'ms');
+        parts.push(s.ping.message || '');
+        if (s.ping.checkedAt) parts.push('確認 ' + new Date(s.ping.checkedAt).toLocaleTimeString('ja-JP'));
+      } else {
+        parts.push('🏓 ピング未確認（「ピング」ボタンで確認できます）');
+      }
+      if (s.kind === 'bot') {
+        parts.push('最終ログ: ' + (s.lastLogAt ? new Date(s.lastLogAt).toLocaleString('ja-JP') : 'まだなし'));
+      }
+      if (s.uptimeMs != null) parts.push('稼働 ' + fmtDuration(s.uptimeMs));
+      return '<div class="type">' + esc(parts.filter(Boolean).join(' ／ ')) + '</div>';
+    }
     function entryHtml(s) {
       var badge = s.restarting
         ? '<span class="badge" style="background:#b58900">再起動待ち</span>'
@@ -410,7 +445,8 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         + (!s.running && s.lastExit ? ' ／ ' + s.lastExit.reason : '');
       return '<div class="entry"><div class="meta"><strong>' + esc(s.name) + '</strong> ' + badge
         + ' <span class="badge">' + esc(typeLabel) + '</span>' + publicBadge + runtimeBadge
-        + '<div class="type">' + esc(sub) + '</div>' + urls + '</div>'
+        + (s.needsRestart ? ' <span class="badge" style="background:#b58900">更新済み・再起動で反映</span>' : '')
+        + '<div class="type">' + esc(sub) + '</div>' + pingHtml(s) + urls + '</div>'
         + (s.running
           ? '<button class="danger" data-stop="' + esc(s.id) + '">停止</button>'
           : '<button class="start" data-run="' + esc(s.id) + '">起動</button>')
@@ -423,6 +459,10 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
             ? '<button class="sub" data-unpublish="' + esc(s.id) + '">公開を止める</button>'
             : '<button class="sub" data-publish="' + esc(s.id) + '">公開する</button>')
         + '<button class="sub" data-log="' + esc(s.id) + '">ログ</button>'
+        + (s.running ? '<button class="sub" data-ping="' + esc(s.id) + '">🏓 ピング</button>' : '')
+        + (s.running ? '<button class="sub" data-restart="' + esc(s.id) + '">再起動</button>' : '')
+        + '<button class="sub" data-edit="' + esc(s.id) + '">✏️ コード編集</button>'
+        + '<button class="sub" data-replace="' + esc(s.id) + '">📁 ファイル置換</button>'
         + '<div class="type" style="flex-basis:100%">設定: '
         + '<select data-cfg-kind="' + esc(s.id) + '" style="display:inline-block;width:auto;padding:6px 10px;font-size:13px"'
         + (s.running ? ' disabled title="用途変更は停止中のみ"' : '') + '>'
@@ -502,6 +542,27 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     });
     list.querySelectorAll('[data-log]').forEach(function (btn) {
       btn.onclick = function () { selectedId = btn.getAttribute('data-log'); renderLogs(); };
+    });
+    list.querySelectorAll('[data-ping]').forEach(function (btn) {
+      btn.onclick = function () {
+        btn.disabled = true;
+        btn.textContent = '🏓 確認中…';
+        scriptAction('ping', btn.getAttribute('data-ping'));
+      };
+    });
+    list.querySelectorAll('[data-restart]').forEach(function (btn) {
+      btn.onclick = function () { scriptAction('restart', btn.getAttribute('data-restart')); };
+    });
+    list.querySelectorAll('[data-edit]').forEach(function (btn) {
+      btn.onclick = function () { openEditor(btn.getAttribute('data-edit')); };
+    });
+    list.querySelectorAll('[data-replace]').forEach(function (btn) {
+      btn.onclick = function () {
+        replaceTargetId = btn.getAttribute('data-replace');
+        var input = document.getElementById('replaceFile');
+        input.value = '';
+        input.click();
+      };
     });
     renderLogs();
   }
@@ -633,6 +694,134 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     pre.scrollTop = pre.scrollHeight;
   };
 
+  // ---- ファイル読み取り共通（アップロード／置き換え） ----
+  function readFilePayload(file, onOk) {
+    var isZip = /\\.zip$/i.test(file.name);
+    if (!/\\.(js|mjs|cjs|ts|mts|cts|tsx|py|html?|css|json|txt|md|xml|svg|csv|zip)$/i.test(file.name)) {
+      show(msg2, '対応形式は JS/TS/Python/HTML/CSS/JSON等の静的ファイル/Zip です', false); return;
+    }
+    var limit = isZip ? 2 * 1024 * 1024
+      : (/\\.(html?|css|json|txt|md|xml|svg|csv)$/i.test(file.name) ? 1024 * 1024 : 256 * 1024);
+    if (file.size > limit) {
+      show(msg2, 'ファイルが大きすぎます（上限' + Math.round(limit / 1024) + 'KB）', false); return;
+    }
+    if (isZip) {
+      file.arrayBuffer().then(function (buf) {
+        var bytes = new Uint8Array(buf);
+        var binary = '';
+        for (var i = 0; i < bytes.length; i += 32768) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+        }
+        onOk(file.name, null, btoa(binary));
+      }).catch(function () { show(msg2, 'ファイルを読めませんでした', false); });
+    } else {
+      file.text().then(function (text) { onOk(file.name, text, null); })
+        .catch(function () { show(msg2, 'ファイルを読めませんでした', false); });
+    }
+  }
+
+  // ---- ファイル置き換え（途中で変更。ID・URL・設定はそのまま） ----
+  document.getElementById('replaceFile').addEventListener('change', function () {
+    var file = this.files && this.files[0];
+    var id = replaceTargetId;
+    replaceTargetId = null;
+    if (!file || !id) return;
+    var target = scriptsData && scriptsData.scripts.find(function (s) { return s.id === id; });
+    var label = target ? target.name : id;
+    if (!confirm('「' + label + '」を「' + file.name + '」で置き換えますか？\\nID・URL・用途・公開設定はそのまま引き継がれます。起動中でも保存でき、再起動で反映されます。')) return;
+    readFilePayload(file, function (name, content, contentBase64) {
+      api('/api/admin/scripts/replace', {
+        method: 'POST',
+        body: JSON.stringify({ id: id, name: name, content: content, contentBase64: contentBase64 }),
+      }).then(function (r) {
+        if (!r.data.ok) { show(msg2, r.data.error || '置き換えできませんでした', false); return; }
+        selectedId = id;
+        scriptsData = r.data;
+        renderScripts();
+        show(msg2, r.data.message || '置き換えました', true);
+      }).catch(function () { show(msg2, '通信エラー', false); });
+    });
+  });
+
+  // ---- コード編集エディタ ----
+  function editorMsg(text, ok) {
+    show(document.getElementById('editorMsg'), text, ok);
+  }
+  function loadEditorCode(id, path) {
+    api('/api/admin/scripts/code', {
+      method: 'POST',
+      body: JSON.stringify({ id: id, path: path || null }),
+    }).then(function (r) {
+      if (!r.data.ok) { editorMsg(r.data.error || 'コードを読み込めませんでした', false); return; }
+      var code = r.data.code;
+      editorId = code.id;
+      editorDirty = false;
+      document.getElementById('editorTitle').textContent = '（' + code.name + '）';
+      var sel = document.getElementById('editorFile');
+      sel.innerHTML = (code.files || []).map(function (f) {
+        return '<option value="' + esc(f.path) + '">'
+          + esc(f.path) + (code.entry && f.path === code.entry ? '（入口）' : '')
+          + '（' + Math.max(1, Math.round(f.size / 1024)) + 'KB）</option>';
+      }).join('');
+      sel.value = code.path;
+      document.getElementById('editorCode').value = code.content;
+      editorMsg('', true);
+    }).catch(function () { editorMsg('通信エラー', false); });
+  }
+  function openEditor(id) {
+    var card = document.getElementById('editorCard');
+    card.hidden = false;
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    loadEditorCode(id, null);
+  }
+  document.getElementById('editorFile').addEventListener('change', function () {
+    if (!editorId) return;
+    if (editorDirty && !confirm('保存していない変更があります。破棄して別のファイルを開きますか？')) {
+      loadEditorCode(editorId, null);
+      return;
+    }
+    loadEditorCode(editorId, this.value);
+  });
+  document.getElementById('editorCode').addEventListener('input', function () { editorDirty = true; });
+  document.getElementById('editorClose').onclick = function () {
+    if (editorDirty && !confirm('保存していない変更があります。閉じますか？')) return;
+    editorDirty = false;
+    editorId = null;
+    document.getElementById('editorCard').hidden = true;
+  };
+  function saveEditor(restartAfter) {
+    if (!editorId) return;
+    var id = editorId;
+    var path = document.getElementById('editorFile').value;
+    var content = document.getElementById('editorCode').value;
+    editorMsg('保存中…', true);
+    api('/api/admin/scripts/update-code', {
+      method: 'POST',
+      body: JSON.stringify({ id: id, path: path, content: content }),
+    }).then(function (r) {
+      if (!r.data.ok) { editorMsg(r.data.error || '保存できませんでした', false); return; }
+      editorDirty = false;
+      selectedId = id;
+      scriptsData = r.data;
+      renderScripts();
+      editorMsg(r.data.message || '保存しました', true);
+      if (restartAfter) {
+        editorMsg('保存しました。再起動中…', true);
+        api('/api/admin/scripts/restart', {
+          method: 'POST',
+          body: JSON.stringify({ id: id }),
+        }).then(function (r2) {
+          if (!r2.data.ok) { editorMsg(r2.data.error || '再起動できませんでした', false); return; }
+          scriptsData = r2.data;
+          renderScripts();
+          editorMsg(r2.data.message || '再起動しました', true);
+        }).catch(function () { editorMsg('通信エラー（保存は完了しています）', false); });
+      }
+    }).catch(function () { editorMsg('通信エラー', false); });
+  }
+  document.getElementById('editorSave').onclick = function () { saveEditor(false); };
+  document.getElementById('editorSaveRestart').onclick = function () { saveEditor(true); };
+
   // ---- アップロード ----
   document.getElementById('upload').onclick = function () {
     var fileInput = document.getElementById('file');
@@ -655,28 +844,9 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
     }
     if (file) {
-      var isZip = /\\.zip$/i.test(file.name);
-      if (!/\\.(js|mjs|cjs|ts|mts|cts|tsx|py|html?|css|json|txt|md|xml|svg|csv|zip)$/i.test(file.name)) {
-        show(msg2, '対応形式は JS/TS/Python/HTML/CSS/JSON等の静的ファイル/Zip です', false); return;
-      }
-      var limit = isZip ? 2 * 1024 * 1024
-        : (/\\.(html?|css|json|txt|md|xml|svg|csv)$/i.test(file.name) ? 1024 * 1024 : 256 * 1024);
-      if (file.size > limit) {
-        show(msg2, 'ファイルが大きすぎます（上限' + Math.round(limit / 1024) + 'KB）', false); return;
-      }
-      if (isZip) {
-        file.arrayBuffer().then(function (buf) {
-          var bytes = new Uint8Array(buf);
-          var binary = '';
-          for (var i = 0; i < bytes.length; i += 32768) {
-            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
-          }
-          send(file.name, null, btoa(binary));
-        }).catch(function () { show(msg2, 'ファイルを読めませんでした', false); });
-      } else {
-        file.text().then(function (text) { send(file.name, text); })
-          .catch(function () { show(msg2, 'ファイルを読めませんでした', false); });
-      }
+      readFilePayload(file, function (name, content, contentBase64) {
+        send(name, content, contentBase64);
+      });
       return;
     }
     var name = document.getElementById('pasteName').value.trim() || 'script.js';
