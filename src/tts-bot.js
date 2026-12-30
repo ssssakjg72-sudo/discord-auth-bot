@@ -16,12 +16,16 @@ const TTS_BOT_PERMISSIONS =
 
 const TTS_BOT_REQUIREMENTS = [
   'discord.py[voice]>=2.7.0',
+  'PyNaCl>=1.5.0',
+  // システムにffmpegが無い環境でも再生できるよう、ffmpegバイナリ同梱版も入れる
+  // （新しい版はバイナリが巨大でインストール上限200MBを超えるため0.5系に固定）
+  'imageio-ffmpeg>=0.5.1,<0.6',
   'gTTS>=2.5.0',
   'aiohttp>=3.9.0',
   '',
 ].join('\n');
 
-const TTS_BOT_MAIN = String.raw`# 読み上げBot（サンプル） v1.23.0
+const TTS_BOT_MAIN = String.raw`# 読み上げBot（サンプル） v1.24.0
 # トークンは環境変数 DISCORD_TOKEN で渡します（コードに直書きしないでください）。
 # 使い方: ボイスチャンネルに入って /join → そのテキストチャンネルの
 # メッセージを自動で読み上げます。/help でコマンド一覧（!join等の旧コマンドも使えます）。
@@ -39,7 +43,7 @@ import discord
 from discord import app_commands
 from gtts import gTTS
 
-TTS_BOT_VERSION = "1.23.0"
+TTS_BOT_VERSION = "1.24.0"
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 VOICEVOX_URL = os.getenv("VOICEVOX_URL", "").strip().rstrip("/")
@@ -73,6 +77,71 @@ speaking = {}      # guild_id -> 今読み上げている文章（読み上げ�
 started_at = time.time()
 slash_synced_guilds = set()  # スラッシュコマンド登録済みサーバーID
 heartbeat_task = None
+last_error_notice = {}  # guild_id -> 最後にエラー通知した時刻（連投防止）
+
+# --- 音声まわりの診断（/joinできても音が出ない問題の切り分け用） ---
+# ffmpeg: システム版が無ければ imageio-ffmpeg 同梱バイナリを使う。
+# Opus: libopusが無い環境では discord.py のPCM再生が失敗するため、
+#       ffmpeg側でOpusへ変換して送る再生方式へ切り替える。
+audio_stats = {
+    "synthOk": 0, "synthFail": 0, "playOk": 0, "playFail": 0,
+    "lastEngine": "", "lastAudioBytes": 0, "lastError": "",
+}
+
+
+def resolve_ffmpeg():
+    found = shutil.which("ffmpeg")
+    if found:
+        return found, "system"
+    try:
+        import imageio_ffmpeg
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled and os.path.isfile(bundled):
+            if not os.access(bundled, os.X_OK):
+                try:
+                    os.chmod(bundled, 0o755)
+                except Exception:
+                    pass
+            if os.access(bundled, os.X_OK):
+                return bundled, "imageio-ffmpeg"
+    except Exception as exc:
+        print("imageio-ffmpegの取得に失敗しました:", exc, flush=True)
+    return None, "none"
+
+
+FFMPEG_PATH, FFMPEG_SOURCE = resolve_ffmpeg()
+
+
+def ensure_opus():
+    try:
+        if discord.opus.is_loaded():
+            return True
+    except Exception:
+        return False
+    for name in ("opus", "libopus.so.0", "libopus.so", "libopus-0.dll", "libopus.dylib"):
+        try:
+            discord.opus.load_opus(name)
+            if discord.opus.is_loaded():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+OPUS_LOADED = ensure_opus()
+try:
+    import nacl  # noqa: F401  (ボイス暗号化に必須。discord.py[voice]で入る)
+    NACL_AVAILABLE = True
+except Exception:
+    NACL_AVAILABLE = False
+
+
+def audio_diagnostics_text():
+    ffmpeg = ("✅ ffmpegあり（" + ("システム" if FFMPEG_SOURCE == "system"
+              else "同梱版 imageio-ffmpeg") + "）") if FFMPEG_PATH else "❌ ffmpegなし"
+    opus = "✅ Opusあり" if OPUS_LOADED else "⚠️ libopusなし（ffmpegでOpus変換して再生）"
+    nacl = "✅ PyNaClあり" if NACL_AVAILABLE else "❌ PyNaClなし（ボイス暗号化不可）"
+    return ffmpeg + " ／ " + opus + " ／ " + nacl
 
 
 def load_settings():
@@ -174,6 +243,10 @@ def status_snapshot():
         "latencyMs": round(client.latency * 1000) if client.latency == client.latency else None,
         "uptimeSec": int(time.time() - started_at),
         "slashGuilds": len(slash_synced_guilds),
+        "ffmpeg": {"available": bool(FFMPEG_PATH), "source": FFMPEG_SOURCE},
+        "opusLoaded": OPUS_LOADED,
+        "naclAvailable": NACL_AVAILABLE,
+        "audio": dict(audio_stats),
     }
 
 
@@ -274,28 +347,151 @@ def synth_gtts(text):
     return buf.getvalue()
 
 
-async def synth(text, settings):
-    """(音声データ, 実際に使ったエンジン) を返す。VOICEVOX失敗時はgTTSへ。"""
-    engine = settings.get("engine", DEFAULT_ENGINE)
-    if engine == "voicevox" and VOICEVOX_URL:
+def check_audio(audio, engine):
+    if not audio or len(audio) < 200:
+        raise RuntimeError(
+            engine + "の音声データが空でした（" + str(len(audio or b"")) + "バイト）"
+        )
+    return audio
+
+
+async def synth_gtts_retry(text):
+    """gTTSは一時的な制限・通信失敗が多いので、少し待って再試行する。"""
+    last_exc = None
+    for attempt in range(3):
         try:
-            return await synth_voicevox(text, settings), "voicevox"
+            audio = await asyncio.wait_for(
+                asyncio.to_thread(synth_gtts, text), timeout=25
+            )
+            return check_audio(audio, "gTTS")
         except Exception as exc:
-            print("VOICEVOXエラー（gTTSに切り替えます）:", exc)
-    elif engine == "voicevox" and not VOICEVOX_URL:
-        print("VOICEVOX_URL未設定のためgTTSで読み上げます")
-    return await asyncio.to_thread(synth_gtts, text), "gtts"
+            last_exc = exc
+            print("gTTS合成失敗（" + str(attempt + 1) + "/3回目）:",
+                  type(exc).__name__, exc, flush=True)
+            if attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
+    raise RuntimeError("gTTSで合成できませんでした: " + str(last_exc))
+
+
+async def synth(text, settings):
+    """(音声データ, 実際に使ったエンジン) を返す。
+
+    主エンジンが失敗したら、もう一方（VOICEVOX⇔gTTS）へ自動で切り替える。
+    両方失敗したら理由入りの例外を投げ、呼び出し側で表示する。
+    """
+    engine = settings.get("engine", DEFAULT_ENGINE)
+    order = []
+    if engine == "voicevox" and VOICEVOX_URL:
+        order = ["voicevox", "gtts"]
+    elif engine == "voicevox":
+        print("VOICEVOX_URL未設定のためgTTSで読み上げます", flush=True)
+        order = ["gtts"]
+    elif VOICEVOX_URL:
+        order = ["gtts", "voicevox"]
+    else:
+        order = ["gtts"]
+    errors = []
+    for name in order:
+        started = time.time()
+        try:
+            if name == "voicevox":
+                audio = check_audio(await synth_voicevox(text, settings), "VOICEVOX")
+            else:
+                audio = await synth_gtts_retry(text)
+            audio_stats["synthOk"] += 1
+            audio_stats["lastEngine"] = name
+            audio_stats["lastAudioBytes"] = len(audio)
+            print("🎵 音声合成OK: " + name + " " + str(len(audio)) + "バイト"
+                  + "（" + str(round((time.time() - started) * 1000)) + "ms）",
+                  flush=True)
+            return audio, name
+        except Exception as exc:
+            errors.append(name + ": " + str(exc))
+            print("⚠️ 音声合成エラー（" + name + "）:", exc, flush=True)
+    audio_stats["synthFail"] += 1
+    raise RuntimeError("音声合成に失敗しました（" + " ／ ".join(errors) + "）")
+
+
+def make_source(audio, settings, prefer_opus):
+    """再生ソースを作る。libopusが無い環境ではffmpegでOpus変換して送る。"""
+    speed = float(settings.get("speed", 1.0))
+    filters = ["volume=0.8"]
+    if abs(speed - 1.0) > 0.01:
+        filters.append("atempo=" + str(speed))
+    options = "-filter:a " + ",".join(filters)
+    if prefer_opus or not OPUS_LOADED:
+        return discord.FFmpegOpusAudio(
+            io.BytesIO(audio), pipe=True, executable=FFMPEG_PATH,
+            bitrate=128, options=options,
+        ), "opus"
+    source = discord.FFmpegPCMAudio(
+        io.BytesIO(audio), pipe=True, executable=FFMPEG_PATH, options=options,
+    )
+    return discord.PCMVolumeTransformer(source, volume=1.0), "pcm"
+
+
+async def play_once(voice, source):
+    """再生して終わるまで待つ。再生エラーは握り潰さず例外で返す。"""
+    done = asyncio.Event()
+    result = {}
+    loop = asyncio.get_running_loop()
+
+    def after(err):
+        result["error"] = err
+        loop.call_soon_threadsafe(done.set)
+
+    voice.play(source, after=after)
+    try:
+        await asyncio.wait_for(done.wait(), timeout=180)
+    except asyncio.TimeoutError:
+        try:
+            voice.stop()
+        except Exception:
+            pass
+        raise RuntimeError("再生が終わらなかったため止めました（180秒）")
+    if result.get("error") is not None:
+        raise RuntimeError("再生エラー: " + str(result["error"]))
+
+
+async def notify_read_error(guild, text):
+    """読み上げ失敗をテキストチャンネルにも知らせる（60秒に1回まで）。"""
+    now = time.time()
+    if now - last_error_notice.get(guild.id, 0) < 60:
+        return
+    last_error_notice[guild.id] = now
+    channel = guild.get_channel(read_channels.get(guild.id) or 0)
+    if channel is None:
+        return
+    try:
+        await channel.send(
+            "⚠️ 読み上げに失敗しました: " + text[:300]
+            + "\n/status で音声まわりの状態（ffmpeg・Opus・合成成功/失敗）を確認できます"
+        )
+    except Exception:
+        pass
 
 
 async def worker(guild_id):
     queue = queues.setdefault(guild_id, asyncio.Queue())
     while True:
         text = await queue.get()
+        guild = client.get_guild(guild_id)
         try:
-            guild = client.get_guild(guild_id)
             voice = guild.voice_client if guild else None
             if not voice or not voice.is_connected():
+                emit_status("error", "⚠️ ボイス未接続のため読み上げを飛ばしました: 「"
+                            + text[:60] + "」（/join し直してください）")
                 continue
+            if not FFMPEG_PATH:
+                raise RuntimeError(
+                    "ffmpegがありません（システムにも同梱版にも見つかりません）。"
+                    "/runnerで読み上げBotを再作成して依存を入れ直してください"
+                )
+            if not NACL_AVAILABLE:
+                raise RuntimeError(
+                    "PyNaClがありません（ボイス暗号化に必須）。"
+                    "/runnerで読み上げBotを再作成して依存を入れ直してください"
+                )
             speaking[guild_id] = text
             await announce_status(
                 "speaking",
@@ -304,23 +500,35 @@ async def worker(guild_id):
             )
             settings = get_settings(guild_id)
             audio, engine = await synth(text, settings)
-            options = None
-            if engine == "gtts":
-                speed = float(settings.get("speed", 1.0))
-                if abs(speed - 1.0) > 0.01:
-                    options = "-filter:a atempo=" + str(speed)
-            source = discord.FFmpegPCMAudio(io.BytesIO(audio), pipe=True, options=options)
-            source = discord.PCMVolumeTransformer(source, volume=0.8)
-            done = asyncio.Event()
-            loop = asyncio.get_running_loop()
-
-            def after(_err):
-                loop.call_soon_threadsafe(done.set)
-
-            voice.play(source, after=after)
-            await done.wait()
+            voice = guild.voice_client
+            if not voice or not voice.is_connected():
+                raise RuntimeError("合成中にボイスから切断されました（/join し直してください）")
+            # まず通常方式、再生エラーならOpus変換方式でもう一度だけ試す
+            last_exc = None
+            for prefer_opus in ([False, True] if OPUS_LOADED else [True]):
+                source, mode = make_source(audio, settings, prefer_opus)
+                try:
+                    await play_once(voice, source)
+                    audio_stats["playOk"] += 1
+                    audio_stats["lastError"] = ""
+                    print("🔊 再生OK: " + engine + " / " + mode + "方式"
+                          + "（ffmpeg: " + FFMPEG_SOURCE + "）", flush=True)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    print("⚠️ 再生失敗（" + mode + "方式）:", exc, flush=True)
+                    if not voice.is_connected():
+                        break
+            if last_exc is not None:
+                audio_stats["playFail"] += 1
+                raise last_exc
         except Exception as exc:
-            emit_status("error", "⚠️ 読み上げエラー: " + str(exc))
+            audio_stats["lastError"] = str(exc)[:300]
+            emit_status("error", "⚠️ 読み上げエラー: " + str(exc)
+                        + " ／ " + audio_diagnostics_text())
+            if guild is not None:
+                await notify_read_error(guild, str(exc))
         finally:
             speaking.pop(guild_id, None)
             queue.task_done()
@@ -379,6 +587,7 @@ HELP_TEXT = (
     "/dict del 単語 … 辞書から削除\n"
     "/dict list … 辞書を表示\n"
     "/status … 動いているか・接続先・待ち行列を確認\n"
+    "/test … テスト読み上げ（音が出るか確認）\n"
     "/ping … 応答速度\n"
     "/help … この説明\n"
     "※ !join / !leave 等の旧コマンドもそのまま使えます"
@@ -395,6 +604,11 @@ def status_text(guild=None):
         "声: " + snap["engine"]
         + " ／ 応答 " + (str(snap["latencyMs"]) + "ms" if snap["latencyMs"] is not None else "確認中")
         + " ／ 稼働 " + str(snap["uptimeSec"] // 60) + "分",
+        "音声まわり: " + audio_diagnostics_text(),
+        "合成 成功" + str(audio_stats["synthOk"]) + "回／失敗" + str(audio_stats["synthFail"])
+        + "回 ／ 再生 成功" + str(audio_stats["playOk"]) + "回／失敗"
+        + str(audio_stats["playFail"]) + "回"
+        + (" ／ 最終エラー: " + audio_stats["lastError"] if audio_stats["lastError"] else ""),
     ]
     if snap["connected"]:
         for item in snap["connected"]:
@@ -415,8 +629,17 @@ async def join_voice(guild, member, text_channel):
     """(成功したか, 表示文) を返す。/join と !join 共通。"""
     if not member or not getattr(member, "voice", None) or not member.voice.channel:
         return False, "先にボイスチャンネルに入ってから /join してください"
-    if not shutil.which("ffmpeg"):
-        return False, "ffmpegが無いためボイス再生できません。サーバー環境にffmpegが必要です"
+    if not FFMPEG_PATH:
+        return False, (
+            "ffmpegが無いためボイス再生できません（システムにも同梱版 imageio-ffmpeg "
+            "にも見つかりません）。/runnerで読み上げBotを再作成して、"
+            "依存パッケージを入れ直してください"
+        )
+    if not NACL_AVAILABLE:
+        return False, (
+            "PyNaClが無いためボイス再生できません。"
+            "/runnerで読み上げBotを再作成して、依存パッケージを入れ直してください"
+        )
     voice_channel = member.voice.channel
     perms = voice_channel.permissions_for(guild.me)
     if not perms.connect or not perms.speak:
@@ -440,9 +663,12 @@ async def join_voice(guild, member, text_channel):
     message = (
         "🔊 読み上げを開始します（" + guild.name + " / 🔊" + voice_channel.name
         + " / 💬" + text_channel.name + "）。/leave で退出、/status で状態確認できます"
+        + "\n音声まわり: " + audio_diagnostics_text()
     )
     await announce_status("joined", "🎧 接続しました: " + guild.name
-                          + " / 🔊" + voice_channel.name + " / 💬" + text_channel.name)
+                          + " / 🔊" + voice_channel.name + " / 💬" + text_channel.name
+                          + " ／ " + audio_diagnostics_text())
+    await enqueue_text(guild.id, "読み上げを開始します。テストです")
     return True, message
 
 
@@ -710,6 +936,23 @@ async def slash_speed(
     await reply(interaction, "読み上げ速度を " + str(float(value)) + " に変更しました")
 
 
+@tree.command(name="test", description="テスト読み上げをします（音が出るか確認）")
+@app_commands.guild_only()
+async def slash_test(interaction: discord.Interaction):
+    if not interaction.guild.voice_client:
+        await reply(interaction, "先にボイスチャンネルで /join してください")
+        return
+    queued = await enqueue_text(
+        interaction.guild.id, "テストです。読み上げの音が聞こえていますか"
+    )
+    await reply(
+        interaction,
+        "🔊 テスト読み上げをします（" + audio_diagnostics_text() + "）"
+        + ("。音が出ない場合は /status とこのチャンネルのエラー表示を確認してください"
+           if queued else "。待ち行列がいっぱいです"),
+    )
+
+
 @tree.command(name="status", description="動いているか・接続先・待ち行列を確認します")
 @app_commands.guild_only()
 async def slash_status(interaction: discord.Interaction):
@@ -788,8 +1031,11 @@ async def on_ready():
         + " ／ 参加サーバー " + str(len(client.guilds)) + "件: " + guild_names
         + " ／ 声: " + ("VOICEVOX " + VOICEVOX_URL if DEFAULT_ENGINE == "voicevox" else "gTTS（無料）"),
     )
-    if not shutil.which("ffmpeg"):
-        emit_status("error", "⚠️ ffmpegが見つかりません。ボイス再生にはffmpegが必要です")
+    emit_status(
+        "audio-check" if FFMPEG_PATH and NACL_AVAILABLE else "error",
+        "🎧 音声まわり確認: " + audio_diagnostics_text()
+        + ("" if FFMPEG_PATH else "（/runnerで再作成して依存を入れ直してください）"),
+    )
     for guild in list(client.guilds):
         await sync_slash_commands(guild)
     await announce_status(
@@ -888,6 +1134,17 @@ async def on_message(message):
 
         if command in ("leave", "退出", "bye"):
             await channel.send(await leave_voice(message.guild))
+            return
+
+        if command in ("test", "テスト"):
+            if not message.guild.voice_client:
+                await channel.send("先にボイスチャンネルで /join してください")
+            else:
+                await enqueue_text(
+                    message.guild.id, "テストです。読み上げの音が聞こえていますか"
+                )
+                await channel.send("🔊 テスト読み上げをします（"
+                                   + audio_diagnostics_text() + "）")
             return
 
         if command in ("status", "状態"):

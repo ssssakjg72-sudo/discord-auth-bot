@@ -1228,6 +1228,22 @@ function consumeTtsStatusLine(entry, line) {
       latencyMs: num(data.latencyMs),
       uptimeSec: num(data.uptimeSec),
       slashGuilds: num(data.slashGuilds) || 0,
+      ffmpeg: {
+        available: Boolean(data.ffmpeg && data.ffmpeg.available),
+        source: ['system', 'imageio-ffmpeg'].includes(data.ffmpeg && data.ffmpeg.source)
+          ? data.ffmpeg.source : 'none',
+      },
+      opusLoaded: Boolean(data.opusLoaded),
+      naclAvailable: data.naclAvailable !== false,
+      audio: {
+        synthOk: num(data.audio && data.audio.synthOk) || 0,
+        synthFail: num(data.audio && data.audio.synthFail) || 0,
+        playOk: num(data.audio && data.audio.playOk) || 0,
+        playFail: num(data.audio && data.audio.playFail) || 0,
+        lastEngine: str(data.audio && data.audio.lastEngine, 30),
+        lastAudioBytes: num(data.audio && data.audio.lastAudioBytes) || 0,
+        lastError: str(data.audio && data.audio.lastError, 300),
+      },
       event: str(data.event, 40),
       lastMessage: str(data.lastMessage, 200),
       updatedAt: new Date().toISOString(),
@@ -1451,8 +1467,10 @@ function mediaToolsInfo() {
     ffprobe: { available: ffprobe.available, version: ffprobe.version },
     message: ffmpeg.available
       ? null
-      : 'この環境にはffmpegが見つかりません。Discordのボイス再生（読み上げBot等）にはffmpegが必要です。'
-        + 'RenderのNode環境には通常ffmpegが入っていますが、無い場合は環境にffmpegを入れてください',
+      : 'この環境のシステムにはffmpegが見つかりません。サンプル読み上げBotは同梱版'
+        + '（imageio-ffmpeg）で再生できますが、それ以外のボイスBotは再生できない場合があります。'
+        + '読み上げBotで音が出ない場合は、/runnerで再作成して依存を入れ直し、'
+        + '一覧の状態パネルでffmpeg・合成成功/失敗を確認してください',
   };
   return mediaToolsCache;
 }
@@ -1590,7 +1608,9 @@ function parsePipDeps(rootDir, script) {
       + `${resolved.runtime.label} が満たしていません。動かない場合はPythonバージョンを変えてください`);
   }
   if (packages.some((pkg) => /^(discord\.py|discord)$/i.test(pkg.name))) {
-    warnings.push('discord.py[voice]等のボイス機能にはffmpegも必要です（一覧の前提ツールで有無を確認できます）。'
+    warnings.push('discord.py[voice]等のボイス機能にはffmpegも必要です（システムに無い場合は'
+      + 'imageio-ffmpegをrequirements.txtに入れると同梱バイナリで再生できます。'
+      + 'libopusが無い環境ではffmpegでOpus変換して再生する方式が確実です）。'
       + 'VOICEVOXを使う場合はVOICEVOXエンジン（127.0.0.1:50021等）が別途動いている必要があります。'
       + 'このサーバー内ではVOICEVOXは起動しないため、外部サーバーのURLを環境変数VOICEVOX_URLで渡すか、'
       + 'gTTS等の無料TTSへの切り替えを検討してください');
@@ -2803,8 +2823,10 @@ async function createTtsBot(options) {
       installing: installs.has(script.id),
       warning: restarted.ok ? undefined : restarted.error,
       message: restarted.ok
-        ? `読み上げBot「${verified.username}」を最新版（スラッシュコマンド・状態表示）に更新して再起動しました。`
-          + '一覧の状態パネルとDiscordの /status で動いているか確認できます'
+        ? `読み上げBot「${verified.username}」を最新版（音が出ない問題の修正含む）に更新しました。`
+          + '依存パッケージ（同梱ffmpeg等）の再インストール後に自動で起動します。'
+          + 'Discordで /join するとテスト読み上げが流れ、/test・/status と一覧の状態パネルで'
+          + '音声まわり（ffmpeg・合成成功/失敗）を確認できます'
         : `読み上げBot「${verified.username}」を最新版に更新しましたが、再起動できませんでした: ${restarted.error}`,
     };
   }
