@@ -33,6 +33,10 @@
  *   - ユーザーには汎用メッセージ＋エラーIDを表示し、詳細（発生箇所・ユーザー・
  *     エラー内容・スタックトレース）は管理ログチャンネルとコンソールへ出す
  *
+ * 削除・編集ログ（src/message-log.js）:
+ *   - 削除・編集されたメッセージを管理ログへ記録し、直近50件を保持
+ *   - /削除ログ設定（ON/OFF・記録先）と /削除履歴 は管理者のみ
+ *
  * 参加リクエスト（メンバーシップスクリーニング）について:
  *   DiscordのBot APIではスクリーニングの承認・却下はできない。
  *   そのため「参加は即時（スクリーニング無効）→ Web認証が通った人に自動でロール付与」
@@ -53,6 +57,7 @@ const {
   TextInputStyle,
   REST,
   Routes,
+  Partials,
 } = require('discord.js');
 const { verifyCode, accountAgeDays, accountCreatedAt } = require('./src/auth-code');
 const { randomUUID } = require('crypto');
@@ -77,6 +82,13 @@ const {
   handleMessageForLevel,
   handleMemberAddWelcome,
 } = require('./src/features');
+const {
+  messageLogCommands,
+  handleMessageLogCommand,
+  handleMessageDelete,
+  handleMessageDeleteBulk,
+  handleMessageUpdate,
+} = require('./src/message-log');
 
 const { BOT_TOKEN, CLIENT_ID, GUILD_ID, AUTH_SECRET } = process.env;
 if (!BOT_TOKEN || !CLIENT_ID || !AUTH_SECRET) {
@@ -156,6 +168,7 @@ const commands = [
     ),
 ].map((c) => c.toJSON());
 commands.push(...featureCommands);
+commands.push(...messageLogCommands);
 
 /**
  * スラッシュコマンド登録。
@@ -351,6 +364,9 @@ const client = new Client({
     // /計 の禁止ワード・キーワード応答に必要。Developer Portalでも有効化すること（README参照）。
     GatewayIntentBits.MessageContent,
   ],
+  // キャッシュにないメッセージの削除・編集もイベントを受け取るため。
+  // 内容が取得できない場合はその旨を記録する。
+  partials: [Partials.Message, Partials.Channel],
 });
 
 const raid = createRaidProtection({ sendLog, reportError });
@@ -390,6 +406,35 @@ client.on('messageCreate', async (message) => {
   }
 });
 
+// 削除・編集メッセージの記録（Bot自身のメッセージは除外、管理ログへ送信）
+client.on('messageDelete', async (message) => {
+  try {
+    await handleMessageDelete(message, { sendLog, reportError });
+  } catch (err) {
+    await reportError('削除メッセージ記録', err, { guild: message.guild || null }).catch((reportErr) =>
+      console.error('削除記録エラーの報告に失敗:', reportErr),
+    );
+  }
+});
+
+client.on('messageDeleteBulk', async (messages) => {
+  try {
+    await handleMessageDeleteBulk(messages, { sendLog, reportError });
+  } catch (err) {
+    console.error('一括削除メッセージ記録エラー:', err);
+  }
+});
+
+client.on('messageUpdate', async (oldMessage, newMessage) => {
+  try {
+    await handleMessageUpdate(oldMessage, newMessage, { sendLog, reportError });
+  } catch (err) {
+    await reportError('編集メッセージ記録', err, { guild: newMessage.guild || null }).catch((reportErr) =>
+      console.error('編集記録エラーの報告に失敗:', reportErr),
+    );
+  }
+});
+
 client.on('error', (err) => {
   console.error('Discordクライアントエラー:', err);
 });
@@ -421,6 +466,9 @@ client.on('interactionCreate', async (interaction) => {
   try {
     // ---- 便利機能コマンド（/ヘルプ /投票 /レベル など） ----
     if (await handleFeatureCommand(interaction, { canManage, denyIfCannotManage })) return;
+
+    // ---- 削除・編集ログ（/削除ログ設定 /削除履歴、管理者のみ） ----
+    if (await handleMessageLogCommand(interaction, { canManage, denyIfCannotManage })) return;
 
     // ---- /認証設定 ----
     if (interaction.isChatInputCommand() && interaction.commandName === '認証設定') {
