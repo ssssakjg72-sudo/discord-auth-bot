@@ -14,7 +14,7 @@
 
 const { EmbedBuilder, GuildVerificationLevel, PermissionFlagsBits } = require('discord.js');
 const { accountAgeDays, accountCreatedAt } = require('./auth-code');
-const { getSettings } = require('./settings');
+const { getSettings, isOwnerId } = require('./settings');
 
 // guildId -> { joins: number[], raidUntil: number, prevVerificationLevel: number|null, timer }
 const guildState = new Map();
@@ -40,9 +40,19 @@ function raidRemainingMinutes(guildId) {
 }
 
 /**
- * @param {{ sendLog: (guild, settings, embed) => Promise<void> }} deps
+ * @param {{
+ *   sendLog: (guild, settings, embed) => Promise<boolean>,
+ *   reportError?: (context: string, err: unknown, options?: object) => Promise<string>,
+ * }} deps
  */
-function createRaidProtection({ sendLog }) {
+function createRaidProtection({ sendLog, reportError }) {
+  async function report(context, err, guild, settings, details) {
+    if (reportError) {
+      await reportError(context, err, { guild, settings, details });
+    } else {
+      console.error(`${context}エラー:`, err);
+    }
+  }
   async function startRaidMode(guild, settings, joinCount) {
     const state = stateFor(guild.id);
     const durationMs = Math.max(1, settings.raidDurationMinutes) * 60 * 1000;
@@ -62,14 +72,14 @@ function createRaidProtection({ sendLog }) {
         levelNote = 'サーバーの認証レベルを一時的に「高」に上げました（解除時に戻します）';
       }
     } catch (err) {
-      console.warn('認証レベルの引き上げに失敗:', err.message);
+      await report('嵐対策: 認証レベルの引き上げ', err, guild, settings);
       state.prevVerificationLevel = null;
     }
 
     if (state.timer) clearTimeout(state.timer);
     state.timer = setTimeout(() => {
       endRaidMode(guild, '時間経過による自動解除').catch((err) =>
-        console.warn('嵐モード自動解除に失敗:', err.message),
+        report('嵐対策: 嵐モードの自動解除', err, guild, settings),
       );
     }, durationMs);
     if (state.timer.unref) state.timer.unref();
@@ -107,7 +117,7 @@ function createRaidProtection({ sendLog }) {
           await guild.setVerificationLevel(state.prevVerificationLevel, '嵐対策: 嵐モード解除');
         }
       } catch (err) {
-        console.warn('認証レベルの復元に失敗:', err.message);
+        await report('嵐対策: 認証レベルの復元', err, guild, getSettings(guild.id));
       }
       state.prevVerificationLevel = null;
     }
@@ -131,7 +141,8 @@ function createRaidProtection({ sendLog }) {
   async function handleMemberAdd(member) {
     const guild = member.guild;
     const settings = getSettings(guild.id);
-    if (!settings.raidEnabled || member.user.bot) return;
+    // オーナーは新規アカウント対策の対象外で、参加ラッシュの人数にも数えない。
+    if (!settings.raidEnabled || member.user.bot || isOwnerId(member.user.id)) return;
 
     // ---- 新規アカウント対策 ----
     const ageDays = accountAgeDays(member.user.id);
@@ -146,8 +157,15 @@ function createRaidProtection({ sendLog }) {
             action = '自動キックできませんでした（Botのロール順位・権限を確認してください）';
           }
         } catch (err) {
-          console.warn('新規アカウントの自動キックに失敗:', err.message);
-          action = '自動キックに失敗しました';
+          const errorId = reportError
+            ? await reportError('嵐対策: 新規アカウントの自動キック', err, {
+                guild,
+                settings,
+                details: `対象: <@${member.user.id}> (${member.user.tag})`,
+              })
+            : null;
+          if (!reportError) console.error('嵐対策: 新規アカウントの自動キックエラー:', err);
+          action = `自動キックに失敗しました${errorId ? `（エラーID: ${errorId}）` : ''}`;
         }
       }
       await sendLog(
@@ -180,6 +198,8 @@ function createRaidProtection({ sendLog }) {
   /** メッセージ送信時: 連投・メンション連打の検知 */
   async function handleMessage(message) {
     if (!message.guild || message.author.bot || !message.member) return;
+    // オーナーはスパム対策の対象外。
+    if (isOwnerId(message.author.id)) return;
     const settings = getSettings(message.guild.id);
     if (!settings.raidEnabled || !settings.raidSpamEnabled) return;
 
@@ -231,8 +251,15 @@ function createRaidProtection({ sendLog }) {
         action = `メッセージ削除＋${settings.spamTimeoutMinutes}分タイムアウト`;
       }
     } catch (err) {
-      console.warn('スパム対策のタイムアウトに失敗:', err.message);
-      action = 'メッセージ削除のみ（タイムアウトに失敗）';
+      const errorId = reportError
+        ? await reportError('嵐対策: スパム対策のタイムアウト', err, {
+            guild: message.guild,
+            settings,
+            details: `対象: <@${message.author.id}> (${message.author.tag}) / チャンネル: <#${message.channel.id}>`,
+          })
+        : null;
+      if (!reportError) console.error('嵐対策: スパム対策のタイムアウトエラー:', err);
+      action = `メッセージ削除のみ（タイムアウトに失敗${errorId ? `、エラーID: ${errorId}` : ''}）`;
     }
 
     await sendLog(

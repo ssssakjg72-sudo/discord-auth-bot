@@ -2,7 +2,7 @@
 
 const http = require('http');
 const { issueCode, accountAgeDays } = require('./auth-code');
-const { getSettings } = require('./settings');
+const { getSettings, isOwnerId } = require('./settings');
 
 /**
  * Render無料枠のWebサービスとしてポートを開く簡易HTTPサーバー。
@@ -104,7 +104,7 @@ function authPageHtml() {
 </html>`;
 }
 
-async function handleIssue(req, res) {
+async function handleIssue(req, res, onError) {
   let body = '';
   req.on('data', (chunk) => {
     body += chunk;
@@ -112,21 +112,33 @@ async function handleIssue(req, res) {
   });
   req.on('end', async () => {
     try {
-      const { access_token: accessToken } = JSON.parse(body || '{}');
+      let parsed;
+      try {
+        parsed = JSON.parse(body || '{}');
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
+      }
+      const { access_token: accessToken } = parsed;
       if (!accessToken) return sendJson(res, 400, { ok: false, error: 'アクセストークンがありません' });
 
       // Discord公式APIでトークンの持ち主を確認する
       const meRes = await fetch('https://discord.com/api/users/@me', {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
-      if (!meRes.ok) return sendJson(res, 401, { ok: false, error: 'Discord認証の確認に失敗しました' });
+      if (!meRes.ok) {
+        // トークン自体は記録せず、Discord APIのステータスとエラー本文だけを残す。
+        const detail = await meRes.text().catch(() => '');
+        console.warn(`Discord /users/@me 確認失敗: status=${meRes.status} body=${detail.slice(0, 500)}`);
+        return sendJson(res, 401, { ok: false, error: 'Discord認証の確認に失敗しました' });
+      }
       const me = await meRes.json();
 
       // サブ垢対策: アカウント作成日チェック（Bot側でも再チェックする）
       const guildId = process.env.GUILD_ID || '';
       const minDays = getSettings(guildId).minAccountAgeDays;
       const ageDays = accountAgeDays(me.id);
-      if (ageDays < minDays) {
+      // オーナーはサブ垢チェック（アカウント作成日）の対象外。
+      if (!isOwnerId(me.id) && ageDays < minDays) {
         return sendJson(res, 403, {
           ok: false,
           error: `アカウント作成から${minDays}日以上たってから認証してください（現在${ageDays}日目）`,
@@ -142,13 +154,26 @@ async function handleIssue(req, res) {
         avatar: me.avatar || null,
       });
     } catch (err) {
-      console.error('/api/issue エラー:', err);
-      return sendJson(res, 500, { ok: false, error: 'サーバーエラーが発生しました' });
+      let errorId = null;
+      if (onError) {
+        errorId = await onError('/api/issue（認証コード発行）', err).catch((reportErr) => {
+          console.error('/api/issueエラーの報告に失敗:', reportErr);
+          console.error('/api/issue エラー:', err);
+          return null;
+        });
+      } else {
+        console.error('/api/issue エラー:', err);
+      }
+      return sendJson(res, 500, {
+        ok: false,
+        error: `サーバーエラーが発生しました${errorId ? `（エラーID: ${errorId}）` : ''}`,
+        ...(errorId ? { errorId } : {}),
+      });
     }
   });
 }
 
-function startHttpServer() {
+function startHttpServer({ onError } = {}) {
   const port = Number(process.env.PORT || 3000);
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -162,9 +187,18 @@ function startHttpServer() {
       return res.end(authPageHtml());
     }
     if (url.pathname === '/api/issue' && req.method === 'POST') {
-      return handleIssue(req, res);
+      return handleIssue(req, res, onError);
     }
     return sendJson(res, 404, { ok: false, error: 'not found' });
+  });
+  server.on('error', (err) => {
+    if (onError) {
+      Promise.resolve(onError('HTTPサーバー', err)).catch((reportErr) =>
+        console.error('HTTPサーバーエラーの報告に失敗:', reportErr),
+      );
+    } else {
+      console.error('HTTPサーバーエラー:', err);
+    }
   });
   server.listen(port, () => console.log(`HTTPサーバー起動: port ${port}`));
   return server;

@@ -12,6 +12,28 @@ const path = require('path');
 
 const DATA_FILE = path.join(__dirname, '..', 'data', 'settings.json');
 
+// BotオーナーのDiscordユーザーID。ユーザーIDは公開しても問題ない識別子のため、
+// 環境変数 OWNER_ID が未設定の場合はこのIDを既定値として使う。
+// OWNER_ID に別のIDを入れれば差し替えでき、空文字を明示すればオーナー判定を無効化できる。
+const DEFAULT_OWNER_ID = '1441346354432708658';
+
+function resolveOwnerId() {
+  if (!Object.prototype.hasOwnProperty.call(process.env, 'OWNER_ID')) return DEFAULT_OWNER_ID;
+  const value = String(process.env.OWNER_ID || '').trim();
+  if (!value) return null;
+  if (!/^\d{17,20}$/.test(value)) {
+    console.warn('環境変数 OWNER_ID がDiscordユーザーIDの形式ではないため、オーナー判定を無効化します。');
+    return null;
+  }
+  return value;
+}
+
+const OWNER_ID = resolveOwnerId();
+
+function isOwnerId(userId) {
+  return Boolean(OWNER_ID && userId && String(userId) === OWNER_ID);
+}
+
 let store = {};
 try {
   store = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
@@ -34,6 +56,7 @@ function envNumber(name, fallback) {
 
 function envDefaults() {
   return {
+    ownerId: OWNER_ID,
     roleId: process.env.AUTH_ROLE_ID || null,
     logChannelId: process.env.AUTH_LOG_CHANNEL_ID || null,
     minAccountAgeDays: envNumber('MIN_ACCOUNT_AGE_DAYS', 7),
@@ -52,7 +75,8 @@ function envDefaults() {
 }
 
 function getSettings(guildId) {
-  return { ...envDefaults(), ...(store[guildId] || {}) };
+  // ownerId は環境変数（または既定値）だけで決め、サーバーごとの保存設定では上書きできないようにする。
+  return { ...envDefaults(), ...(store[guildId] || {}), ownerId: OWNER_ID };
 }
 
 function saveSettings(guildId, patch) {
@@ -66,4 +90,4 @@ function saveSettings(guildId, patch) {
   return getSettings(guildId);
 }
 
-module.exports = { getSettings, saveSettings };
+module.exports = { getSettings, saveSettings, OWNER_ID, DEFAULT_OWNER_ID, isOwnerId };
