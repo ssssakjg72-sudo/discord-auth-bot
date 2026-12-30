@@ -119,6 +119,17 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       Webアプリは環境変数 <strong>PORT</strong>（HOST=127.0.0.1）で待ち受けてください（JS: process.env.PORT、Python: os.getenv("PORT")）。起動すると「Webで開く」ボタンが出ます。<strong>公開は既定OFF</strong>で、「公開する」を押したときだけ誰でも見られる公開URLが有効になります。個人情報や管理機能を含むものは公開しないでください。</div>
       <h2 style="margin-top:16px">対応形式</h2>
       <div id="formats"><p class="muted">JavaScript（.js/.mjs/.cjs）/ TypeScript（.ts/.mts/.cts/.tsx）/ Python（.py）/ HTML（.html/.htm）/ CSS・JSON・テキスト等（.css/.json/.txt/.md/.xml/.svg/.csv）/ Zipプロジェクト（.zip・複数ファイル構成）</p></div>
+      <label for="kindSelect">用途（同時実行枠は別々です）</label>
+      <select id="kindSelect">
+        <option value="web">🌐 Webサイト用（公開URL付き）</option>
+        <option value="bot">🤖 Bot用・常駐（長時間稼働・自動再起動可・公開URLなし）</option>
+      </select>
+      <label for="nodeSelect">Node.jsバージョン（JS/TS用。環境にある範囲で最新〜過去まで選択可）</label>
+      <select id="nodeSelect"><option value="auto">自動（現在のNode）</option></select>
+      <label for="pythonSelect">Pythonバージョン（Python用。環境にある範囲で最新〜過去まで選択可）</label>
+      <select id="pythonSelect"><option value="auto">自動（最新のPython）</option></select>
+      <p class="muted" id="runtimeNote">ランタイム一覧を読み込み中…（未インストールのバージョンは選んでも起動時にエラー表示になります）</p>
+      <label class="check"><input type="checkbox" id="autoRestart"> 🤖 Bot用: クラッシュしたら自動再起動する（手動停止時は再起動しません）</label>
       <label for="file">コードファイル（単体コード256KB・静的ファイル1MB・Zip 2MBまで）</label>
       <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="ファイルをドラッグ＆ドロップ、またはクリックして選択">
         <div class="big">🪽</div>
@@ -292,6 +303,50 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     });
   }
 
+  // ---- ランタイムバージョン選択 ----
+  function runtimeOptionsHtml(catalog, autoLabel) {
+    var html = '<option value="auto">' + esc(autoLabel) + '</option>';
+    if (!catalog) return html;
+    (catalog.available || []).forEach(function (r) {
+      html += '<option value="' + esc(r.id) + '">✅ ' + esc(r.label) + '</option>';
+    });
+    (catalog.known || []).forEach(function (k) {
+      if (!k.available) {
+        html += '<option value="' + esc(k.id) + '">⚠️ ' + esc(k.label) + '（未インストール）</option>';
+      }
+    });
+    return html;
+  }
+  function fillRuntimeSelects() {
+    if (!scriptsData || !scriptsData.runtimes) return;
+    var rt = scriptsData.runtimes;
+    [['nodeSelect', rt.node, '自動（現在のNode ' + (rt.node.current || '') + '）'],
+     ['pythonSelect', rt.python, '自動（最新のPython' + (rt.python.current ? ' ' + rt.python.current : '') + '）']]
+      .forEach(function (pair) {
+        var el = document.getElementById(pair[0]);
+        if (!el) return;
+        var current = el.value || 'auto';
+        el.innerHTML = runtimeOptionsHtml(pair[1], pair[2]);
+        el.value = current;
+        if (!el.value) el.value = 'auto';
+      });
+    var note = document.getElementById('runtimeNote');
+    if (note) {
+      var nodeList = (rt.node.available || []).map(function (r) { return r.label; }).join(' / ') || 'なし';
+      var pyList = (rt.python.available || []).map(function (r) { return r.label; }).join(' / ') || 'なし（Pythonは実行できません）';
+      note.textContent = 'この環境で使えるNode.js: ' + nodeList + ' ／ Python: ' + pyList
+        + '。⚠️未インストールのバージョンは選んでも起動時にエラー表示になります。';
+    }
+  }
+  function uploadOptions() {
+    return {
+      kind: document.getElementById('kindSelect').value,
+      nodeVersion: document.getElementById('nodeSelect').value,
+      pythonVersion: document.getElementById('pythonSelect').value,
+      autoRestart: document.getElementById('autoRestart').checked,
+    };
+  }
+
   // ---- スクリプト一覧・ログ ----
   function renderScripts() {
     if (!scriptsData) return;
@@ -303,10 +358,14 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           + '<div class="type">' + esc(f.note) + '</div></div></div>';
       }).join('');
     }
+    fillRuntimeSelects();
     document.getElementById('limits').textContent =
       '保存 ' + scriptsData.scripts.length + '/' + limits.maxScripts + '件 ／ 起動中 '
-      + scriptsData.runningCount + '/' + limits.maxRunning + '件 ／ 自動停止まで最大'
-      + limits.maxRuntimeMinutes + '分 ／ メモリ上限' + limits.memoryMb + 'MB'
+      + '🌐Webサイト用 ' + (scriptsData.runningWeb || 0) + '/' + limits.maxRunningWeb + '件・'
+      + '🤖Bot用 ' + (scriptsData.runningBot || 0) + '/' + limits.maxRunningBot + '件（別枠）'
+      + ' ／ 自動停止まで Webサイト用 最大' + limits.maxRuntimeMinutes + '分・Bot用 最大'
+      + Math.round((limits.botMaxRuntimeMinutes || 1440) / 60) + '時間'
+      + ' ／ メモリ上限' + limits.memoryMb + 'MB'
       + (limits.permissionModel ? ' ／ 権限モデル有効' : ' ／ ⚠️このNodeでは権限モデルが使えません')
       + (limits.pythonAvailable
         ? ' ／ Python ' + limits.pythonVersion + ' 利用可'
@@ -316,14 +375,22 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       list.innerHTML = '<p class="muted">まだファイルがありません。上のフォームからアップロードしてください。</p>';
       return;
     }
-    list.innerHTML = scriptsData.scripts.map(function (s) {
-      var badge = s.running
-        ? '<span class="badge on">起動中</span>'
-        : '<span class="badge">停止中</span>';
+    function entryHtml(s) {
+      var badge = s.restarting
+        ? '<span class="badge" style="background:#b58900">再起動待ち</span>'
+        : s.running
+          ? '<span class="badge on">起動中</span>'
+          : '<span class="badge">停止中</span>';
       var typeLabel = s.typeLabel || s.type;
-      var publicBadge = s.public
-        ? ' <span class="badge" style="background:#b25e09">🌐 公開中</span>'
-        : ' <span class="badge">非公開</span>';
+      var isBot = s.kind === 'bot';
+      var publicBadge = isBot
+        ? ' <span class="badge bot">🤖 Bot用（常駐）</span>'
+          + (s.autoRestart ? ' <span class="badge">自動再起動ON</span>' : '')
+          + (s.restartCount ? ' <span class="badge">再起動' + s.restartCount + '回</span>' : '')
+        : s.public
+          ? ' <span class="badge" style="background:#b25e09">🌐 公開中</span>'
+          : ' <span class="badge">非公開</span>';
+      var runtimeBadge = ' <span class="badge">' + esc(s.runtimeLabel || '') + '</span>';
       var urls = '';
       if (s.running && s.appUrl) {
         urls += '<div class="type">オーナー用URL: <a href="' + esc(s.appUrl) + '" target="_blank" rel="noopener">'
@@ -342,7 +409,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         + (s.running && s.startedAt ? ' ／ 起動: ' + new Date(s.startedAt).toLocaleTimeString('ja-JP') : '')
         + (!s.running && s.lastExit ? ' ／ ' + s.lastExit.reason : '');
       return '<div class="entry"><div class="meta"><strong>' + esc(s.name) + '</strong> ' + badge
-        + ' <span class="badge">' + esc(typeLabel) + '</span>' + publicBadge
+        + ' <span class="badge">' + esc(typeLabel) + '</span>' + publicBadge + runtimeBadge
         + '<div class="type">' + esc(sub) + '</div>' + urls + '</div>'
         + (s.running
           ? '<button class="danger" data-stop="' + esc(s.id) + '">停止</button>'
@@ -350,13 +417,41 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         + (s.running && s.appUrl
           ? '<a class="btn sub" href="' + esc(s.appUrl) + '" target="_blank" rel="noopener">Webで開く</a>'
           : '')
-        + (s.public
-          ? '<button class="sub" data-unpublish="' + esc(s.id) + '">公開を止める</button>'
-          : '<button class="sub" data-publish="' + esc(s.id) + '">公開する</button>')
+        + (isBot
+          ? ''
+          : s.public
+            ? '<button class="sub" data-unpublish="' + esc(s.id) + '">公開を止める</button>'
+            : '<button class="sub" data-publish="' + esc(s.id) + '">公開する</button>')
         + '<button class="sub" data-log="' + esc(s.id) + '">ログ</button>'
+        + '<div class="type" style="flex-basis:100%">設定: '
+        + '<select data-cfg-kind="' + esc(s.id) + '" style="display:inline-block;width:auto;padding:6px 10px;font-size:13px"'
+        + (s.running ? ' disabled title="用途変更は停止中のみ"' : '') + '>'
+        + '<option value="web"' + (isBot ? '' : ' selected') + '>🌐 Webサイト用</option>'
+        + '<option value="bot"' + (isBot ? ' selected' : '') + '>🤖 Bot用（常駐）</option></select> '
+        + (s.runtimeKind
+          ? '<select data-cfg-runtime="' + esc(s.id) + '" data-runtime-kind="' + esc(s.runtimeKind) + '" style="display:inline-block;width:auto;padding:6px 10px;font-size:13px">'
+            + runtimeOptionsHtml(scriptsData.runtimes && scriptsData.runtimes[s.runtimeKind], '自動')
+              .replace('value="' + esc(s.runtimeSelection || 'auto') + '"',
+                'value="' + esc(s.runtimeSelection || 'auto') + '" selected')
+            + '</select> '
+          : '')
+        + (isBot
+          ? '<label style="display:inline;font-size:13px"><input type="checkbox" data-cfg-restart="' + esc(s.id) + '"'
+            + (s.autoRestart ? ' checked' : '') + '> 自動再起動</label>'
+          : '')
+        + '</div>'
         + (s.running ? '' : '<button class="danger" data-del="' + esc(s.id) + '">削除</button>')
         + '</div>';
-    }).join('');
+    }
+    var webScripts = scriptsData.scripts.filter(function (s) { return s.kind !== 'bot'; });
+    var botScripts = scriptsData.scripts.filter(function (s) { return s.kind === 'bot'; });
+    list.innerHTML =
+      '<h2 style="margin:14px 0 10px">🌐 Webサイト用（起動中 ' + (scriptsData.runningWeb || 0)
+      + '/' + limits.maxRunningWeb + '件・公開URL付き）</h2>'
+      + (webScripts.length ? webScripts.map(entryHtml).join('') : '<p class="muted">Webサイト用のファイルはまだありません。</p>')
+      + '<h2 style="margin:18px 0 10px">🤖 Bot用・常駐（起動中 ' + (scriptsData.runningBot || 0)
+      + '/' + limits.maxRunningBot + '件・長時間稼働・自動再起動可）</h2>'
+      + (botScripts.length ? botScripts.map(entryHtml).join('') : '<p class="muted">Bot用のファイルはまだありません。アップロード時に用途で「Bot用」を選んでください。</p>');
     list.querySelectorAll('[data-run]').forEach(function (btn) {
       btn.onclick = function () { scriptAction('run', btn.getAttribute('data-run')); };
     });
@@ -386,6 +481,23 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         } else {
           show(msg2, text, true);
         }
+      };
+    });
+    list.querySelectorAll('[data-cfg-kind]').forEach(function (sel) {
+      sel.onchange = function () {
+        scriptAction('configure', sel.getAttribute('data-cfg-kind'), { options: { kind: sel.value } });
+      };
+    });
+    list.querySelectorAll('[data-cfg-runtime]').forEach(function (sel) {
+      sel.onchange = function () {
+        var options = {};
+        options[sel.getAttribute('data-runtime-kind') === 'python' ? 'pythonVersion' : 'nodeVersion'] = sel.value;
+        scriptAction('configure', sel.getAttribute('data-cfg-runtime'), { options: options });
+      };
+    });
+    list.querySelectorAll('[data-cfg-restart]').forEach(function (box) {
+      box.onchange = function () {
+        scriptAction('configure', box.getAttribute('data-cfg-restart'), { options: { autoRestart: box.checked } });
       };
     });
     list.querySelectorAll('[data-log]').forEach(function (btn) {
@@ -530,7 +642,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       btn.disabled = true;
       api('/api/admin/scripts/upload', {
         method: 'POST',
-        body: JSON.stringify({ name: name, content: content, contentBase64: contentBase64 }),
+        body: JSON.stringify({ name: name, content: content, contentBase64: contentBase64, options: uploadOptions() }),
       }).then(function (r) {
         btn.disabled = false;
         if (!r.data.ok) { show(msg2, r.data.error || 'アップロードできませんでした', false); return; }

@@ -17,7 +17,19 @@ const { spawn, spawnSync } = require('child_process');
  * main.py・index.html等）を自動検出し、複数ファイル構成でも動く。
  * 専用ページ /runner からだけ使う想定（API側でオーナー判定を必須にする）。
  *
- * Webアプリ:
+ * 用途（kind）:
+ * - Webサイト用（web）: 公開URL付き。実行時間上限は短め（既定60分）
+ * - Bot用・常駐（bot）: 長時間稼働（既定24時間）・クラッシュ時の
+ *   自動再起動オプション付き。公開URLはない
+ * - 同時実行枠は用途ごとに別枠（既定 各5件、環境変数で変更可）
+ *
+ * ランタイムバージョン:
+ * - Node.js / Python とも、環境にある範囲で最新から過去まで選べる
+ *   （nvm / fnm / Volta / pyenv / PATH上の実行ファイルを自動検出。
+ *   NODE_BINS / PYTHON_BINS でも追加指定可）。未インストールの
+ *   バージョンは一覧で分かり、選択したまま起動するとエラー表示になる
+ *
+ * Webアプリ（Webサイト用）:
  * - 起動時に空きポートを割り当て、環境変数 PORT / HOST=127.0.0.1 と
  *   コマンドライン引数（JS: process.argv[2]、Python: sys.argv[1]）で渡す
  * - コードがそのポートでWebサーバーを起動すれば、オーナーは
@@ -65,10 +77,27 @@ const MAX_ZIP_BYTES = 2 * 1024 * 1024; // Zipファイル自体 2MB
 const MAX_ZIP_FILES = 200; // Zip内ファイル数
 const MAX_ZIP_TOTAL_BYTES = 5 * 1024 * 1024; // Zip展開後合計 5MB
 const MAX_ZIP_FILE_BYTES = 2 * 1024 * 1024; // Zip内1ファイル 2MB
-const MAX_SCRIPTS = 20;
-const MAX_RUNNING = 3;
+function envInt(name, fallback, min, max) {
+  const value = Math.floor(Number(process.env[name]));
+  if (!Number.isFinite(value) || value < min) return fallback;
+  return Math.min(value, max);
+}
+
+const MAX_SCRIPTS = envInt('SCRIPT_MAX_SCRIPTS', 50, 1, 200);
+// 用途別に別枠で同時実行できる（サイト用とBot用が互いの枠を食い合わない）
+const MAX_RUNNING_WEB = envInt(
+  'SCRIPT_MAX_RUNNING_WEB',
+  envInt('SCRIPT_MAX_RUNNING', 5, 1, 50),
+  1, 50,
+);
+const MAX_RUNNING_BOT = envInt('SCRIPT_MAX_RUNNING_BOT', 5, 1, 50);
+const MAX_RUNNING = MAX_RUNNING_WEB + MAX_RUNNING_BOT;
+// Webサイト用は短め、Bot用（常駐）は長めに稼働できる
 const MAX_RUNTIME_MS = Math.max(1, Number(process.env.SCRIPT_MAX_RUNTIME_MINUTES) || 60) * 60 * 1000;
-const MEMORY_MB = 128;
+const BOT_MAX_RUNTIME_MS = envInt('SCRIPT_BOT_MAX_RUNTIME_MINUTES', 24 * 60, 1, 7 * 24 * 60) * 60 * 1000;
+// Bot用の自動再起動（クラッシュ時のみ。手動停止・上限停止では再起動しない）
+const BOT_MAX_RESTARTS = envInt('SCRIPT_BOT_MAX_RESTARTS', 10, 0, 100);
+const MEMORY_MB = envInt('SCRIPT_MEMORY_MB', 128, 32, 2048);
 const PYTHON_MEMORY_MB = 512; // Pythonは仮想メモリを多く使うため緩め
 const MAX_LOG_LINES = 300;
 const MAX_LOG_CHARS = 64 * 1024;
@@ -213,34 +242,245 @@ function scanDangerous(content, type = 'javascript') {
   return hits;
 }
 
-// ---------- Python の有無 ----------
+// ---------- ランタイム（Node / Python）のバージョン検出 ----------
+//
+// 環境にある範囲で最新から過去まで選べるようにする。
+// - 現在のNode（process.execPath）と、nvm / fnm / Volta / n 等の
+//   バージョン管理フォルダ、PATH上の node / nodeXX を探す
+// - Pythonは pyenv フォルダ、PATH上の python3 / python3.x を探す
+// - 環境変数 NODE_BINS / PYTHON_BINS（カンマ区切りの実行ファイルパス）でも追加できる
+//   （単体の NODE_BIN / PYTHON_BIN も従来どおり使える）
+// 見つからないバージョンは一覧で「未インストール」と表示し、選択しても
+// 起動時に分かりやすいエラーになる。勝手にダウンロードはしない。
+
+const KNOWN_NODE_MAJORS = [24, 22, 20, 18, 16];
+const KNOWN_PYTHON_MINORS = ['3.13', '3.12', '3.11', '3.10', '3.9', '3.8'];
+
+function parseVersion(text) {
+  const match = String(text || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
+}
+
+function compareVersions(a, b) {
+  return (b.major - a.major) || (b.minor - a.minor) || (b.patch - a.patch);
+}
+
+function listDirs(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name);
+  } catch {
+    return [];
+  }
+}
+
+function candidateBins(kind) {
+  const home = os.homedir();
+  const bins = [];
+  const add = (bin) => { if (bin && !bins.includes(bin)) bins.push(bin); };
+  const addList = (value) => {
+    String(value || '').split(',').map((s) => s.trim()).filter(Boolean).forEach(add);
+  };
+  if (kind === 'node') {
+    add(process.execPath); // 現在のNodeを最優先（auto）
+    addList(process.env.NODE_BINS);
+    add(process.env.NODE_BIN);
+    // バージョン管理ツール配下
+    for (const name of listDirs(path.join(home, '.nvm', 'versions', 'node'))) {
+      add(path.join(home, '.nvm', 'versions', 'node', name, 'bin', 'node'));
+    }
+    for (const name of listDirs(path.join(home, '.local', 'share', 'fnm', 'node-versions'))) {
+      add(path.join(home, '.local', 'share', 'fnm', 'node-versions', name, 'installation', 'bin', 'node'));
+    }
+    for (const name of listDirs(path.join(home, '.volta', 'tools', 'image', 'node'))) {
+      add(path.join(home, '.volta', 'tools', 'image', 'node', name, 'bin', 'node'));
+    }
+    for (const name of listDirs('/usr/local/n/versions/node')) {
+      add(path.join('/usr/local/n/versions/node', name, 'bin', 'node'));
+    }
+    for (const base of ['/opt', '/usr/local']) {
+      for (const name of listDirs(base)) {
+        if (/^node[-_v]?\d/.test(name)) add(path.join(base, name, 'bin', 'node'));
+      }
+    }
+    add('node');
+  } else {
+    addList(process.env.PYTHON_BINS);
+    add(process.env.PYTHON_BIN);
+    for (const name of listDirs(path.join(home, '.pyenv', 'versions'))) {
+      add(path.join(home, '.pyenv', 'versions', name, 'bin', 'python'));
+      add(path.join(home, '.pyenv', 'versions', name, 'bin', 'python3'));
+    }
+    add('python3');
+    add('python');
+  }
+  // PATH上の node / node22 / python3.11 等も拾う
+  const pattern = kind === 'node' ? /^node(\d+)?$/ : /^python3(\.\d+)?$/;
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      if (pattern.test(name)) add(path.join(dir, name));
+    }
+  }
+  return bins.slice(0, 60);
+}
+
+function probeRuntime(kind, bin) {
+  try {
+    const result = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    const text = `${result.stdout || ''}${result.stderr || ''}`.trim();
+    if (result.status !== 0) return null;
+    if (kind === 'python' && !/Python\s+3\./.test(text)) return null;
+    const version = parseVersion(text);
+    if (!version) return null;
+    return {
+      id: `${kind}-${version.major}.${version.minor}.${version.patch}`,
+      kind,
+      bin,
+      version: `${version.major}.${version.minor}.${version.patch}`,
+      major: version.major,
+      minor: version.minor,
+      patch: version.patch,
+      label: kind === 'node' ? `Node.js ${version.major}.${version.minor}.${version.patch}` : `Python ${version.major}.${version.minor}.${version.patch}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+let runtimesCache = null;
+function discoverRuntimes() {
+  if (runtimesCache) return runtimesCache;
+  const found = { node: [], python: [] };
+  for (const kind of ['node', 'python']) {
+    const seenVersions = new Set();
+    const seenRealPaths = new Set();
+    for (const bin of candidateBins(kind)) {
+      // 同じ実体の二重プローブを避ける（/usr/bin/node と node 等）
+      let real = bin;
+      try { real = fs.realpathSync(bin); } catch { /* PATH解決はspawnに任せる */ }
+      if (seenRealPaths.has(real)) continue;
+      seenRealPaths.add(real);
+      const runtime = probeRuntime(kind, bin);
+      if (!runtime || seenVersions.has(runtime.version)) continue;
+      seenVersions.add(runtime.version);
+      found[kind].push(runtime);
+    }
+    found[kind].sort(compareVersions);
+  }
+  runtimesCache = found;
+  return found;
+}
+
+/** ページ表示用: 使えるバージョンと、既知だが未インストールのバージョン */
+function runtimeCatalog() {
+  const found = discoverRuntimes();
+  const nodeKnown = KNOWN_NODE_MAJORS.map((major) => {
+    const hit = found.node.find((r) => r.major === major);
+    return {
+      id: `node-${major}`,
+      label: `Node.js ${major}.x`,
+      available: Boolean(hit),
+      version: hit ? hit.version : null,
+    };
+  });
+  const pythonKnown = KNOWN_PYTHON_MINORS.map((minorLabel) => {
+    const [major, minor] = minorLabel.split('.').map(Number);
+    const hit = found.python.find((r) => r.major === major && r.minor === minor);
+    return {
+      id: `python-${minorLabel}`,
+      label: `Python ${minorLabel}.x`,
+      available: Boolean(hit),
+      version: hit ? hit.version : null,
+    };
+  });
+  const pub = (r) => ({ id: r.id, label: r.label, version: r.version });
+  return {
+    node: {
+      current: process.versions.node,
+      available: found.node.map(pub),
+      known: nodeKnown,
+    },
+    python: {
+      current: found.python.length ? found.python[0].version : null,
+      available: found.python.map(pub),
+      known: pythonKnown,
+    },
+  };
+}
+
+/**
+ * 選択値（'auto' / 'node-22' / 'node-22.14.0' / 'python-3.11' 等）から
+ * 実際に使うランタイムを決める。見つからなければ {error}。
+ */
+function resolveRuntime(kind, selection) {
+  const found = discoverRuntimes()[kind];
+  const label = kind === 'node' ? 'Node.js' : 'Python';
+  if (!found.length) {
+    return {
+      error: kind === 'python'
+        ? 'この環境にはPython（python3）が見つからないため、Pythonファイルを実行できません。RenderのNode環境では通常python3が使えますが、見つからない場合は管理者に確認してください'
+        : 'この環境にはNode.jsが見つかりません',
+    };
+  }
+  const sel = String(selection || 'auto').trim().toLowerCase();
+  if (!sel || sel === 'auto' || sel === 'default') {
+    // auto: Nodeは現在のNode、Pythonは見つかった最新
+    if (kind === 'node') {
+      const current = found.find((r) => r.version === process.versions.node);
+      if (current) return { runtime: current };
+    }
+    return { runtime: found[0] };
+  }
+  const wanted = sel.replace(new RegExp(`^${kind}-`), '');
+  const exact = found.find((r) => r.version === wanted);
+  if (exact) return { runtime: exact };
+  const parts = wanted.split('.').map(Number);
+  if (parts.length === 1 && Number.isFinite(parts[0])) {
+    const byMajor = found.find((r) => r.major === parts[0]);
+    if (byMajor) return { runtime: byMajor };
+  }
+  if (parts.length === 2 && parts.every(Number.isFinite)) {
+    const byMinor = found.find((r) => r.major === parts[0] && r.minor === parts[1]);
+    if (byMinor) return { runtime: byMinor };
+  }
+  return {
+    error: `選択した${label}バージョン（${wanted}）はこの環境にインストールされていません。`
+      + `使えるのは ${found.map((r) => r.label).join(' / ')} です。`
+      + '別のバージョンを選ぶか、環境にそのバージョンを入れてください'
+      + `（環境変数 ${kind === 'node' ? 'NODE_BINS' : 'PYTHON_BINS'} で実行ファイルの場所も指定できます）`,
+  };
+}
+
+/** 選択値の形式チェック（保存用。未インストールでも保存はできる） */
+function normalizeRuntimeSelection(kind, selection) {
+  const sel = String(selection || 'auto').trim().toLowerCase();
+  if (!sel || sel === 'auto' || sel === 'default') return 'auto';
+  const wanted = sel.replace(new RegExp(`^${kind}-`), '');
+  if (!/^\d+(\.\d+){0,2}$/.test(wanted)) return null;
+  return `${kind}-${wanted}`;
+}
 
 let pythonInfoCache = null;
 function pythonInfo() {
   if (pythonInfoCache) return pythonInfoCache;
-  const candidates = process.env.PYTHON_BIN
-    ? [process.env.PYTHON_BIN]
-    : ['python3', 'python'];
-  for (const bin of candidates) {
-    try {
-      const result = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
-      const text = `${result.stdout || ''}${result.stderr || ''}`.trim();
-      if (result.status === 0 && /Python\s+3\./.test(text)) {
-        pythonInfoCache = { available: true, bin, version: text.replace(/^Python\s+/, '') };
-        return pythonInfoCache;
-      }
-    } catch { /* 次の候補へ */ }
-  }
-  pythonInfoCache = { available: false, bin: null, version: null };
+  const resolved = resolveRuntime('python', 'auto');
+  pythonInfoCache = resolved.runtime
+    ? { available: true, bin: resolved.runtime.bin, version: resolved.runtime.version }
+    : { available: false, bin: null, version: null };
   return pythonInfoCache;
 }
 
-function checkPythonSyntax(body) {
-  const py = pythonInfo();
-  if (!py.available) return null; // 確認できない場合は起動時のエラー表示に任せる
+function checkPythonSyntax(body, selection) {
+  const resolved = resolveRuntime('python', selection || 'auto');
+  if (!resolved.runtime) return null; // 確認できない場合は起動時のエラー表示に任せる
   try {
     const result = spawnSync(
-      py.bin,
+      resolved.runtime.bin,
       ['-I', '-c', "import sys; compile(sys.stdin.read(), '<upload>', 'exec')"],
       { input: body, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024 },
     );
@@ -254,9 +494,9 @@ function checkPythonSyntax(body) {
 
 // ---------- TypeScript / 構文チェック ----------
 
-/** Nodeの型除去フラグ（使えないバージョンではnull） */
-function tsFlag(ext) {
-  const [major, minor] = process.versions.node.split('.').map(Number);
+/** Nodeの型除去フラグ（使えないバージョンではnull）。versionは対象Nodeのバージョン文字列 */
+function tsFlag(ext, version) {
+  const [major, minor] = String(version || process.versions.node).split('.').map(Number);
   // .tsx や enum 等は変換モードが必要（Node 22.13+/23.7+ で利用可、24では安定方向）
   if (ext === '.tsx' || ext === '.mts' || ext === '.cts') {
     if (major >= 24 || (major === 23 && minor >= 7) || (major === 22 && minor >= 13)) {
@@ -270,8 +510,10 @@ function tsFlag(ext) {
   return null;
 }
 
-function checkJsSyntax(body, ext) {
+function checkJsSyntax(body, ext, selection) {
   // ESM/TypeScriptも含め、実ファイルに書いて node --check する（実行はしない）。
+  // 選択したNodeバージョンが使えればそのNodeで確認する（古いNode向けの
+  // 新しい構文などを早めに知らせるため）。
   // --check は型除去フラグを無視するため、TSは先に型を取り除いてから確認する
   let code = body;
   let checkExt = ext || '.js';
@@ -290,7 +532,9 @@ function checkJsSyntax(body, ext) {
   try {
     fs.writeFileSync(file, code, 'utf8');
     const args = ['--check', file];
-    const result = spawnSync(process.execPath, args, {
+    const resolved = resolveRuntime('node', selection || 'auto');
+    const bin = resolved.runtime ? resolved.runtime.bin : process.execPath;
+    const result = spawnSync(bin, args, {
       encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
     });
     if (result.status === 0) return null;
@@ -506,13 +750,17 @@ function loadMeta() {
   try {
     const saved = JSON.parse(fs.readFileSync(META_FILE, 'utf8'));
     if (saved && Array.isArray(saved.scripts)) {
-      // 旧形式（typeなし）は .js として扱う。公開は既定OFF
+      // 旧形式（typeなし）は .js として扱う。公開は既定OFF。
+      // 用途（kind）がない旧データはWebサイト用として扱う
       return saved.scripts.map((s) => ({
+        ...s,
         type: s.type || 'javascript',
         ext: s.ext || '.js',
-        public: Boolean(s.public),
-        ...s,
-        public: Boolean(s.public),
+        kind: s.kind === 'bot' ? 'bot' : 'web',
+        nodeVersion: normalizeRuntimeSelection('node', s.nodeVersion) || 'auto',
+        pythonVersion: normalizeRuntimeSelection('python', s.pythonVersion) || 'auto',
+        autoRestart: Boolean(s.autoRestart),
+        public: s.kind === 'bot' ? false : Boolean(s.public),
       }));
     }
   } catch { /* なければ空 */ }
@@ -549,11 +797,47 @@ function findScript(id) {
   return scripts.find((s) => s.id === String(id)) || null;
 }
 
-function permissionFlag() {
-  const [major, minor] = process.versions.node.split('.').map(Number);
+function permissionFlag(version) {
+  const [major, minor] = String(version || process.versions.node).split('.').map(Number);
   if (major >= 24 || (major === 23 && minor >= 5)) return '--permission';
   if (major >= 20) return '--experimental-permission';
   return null; // 古いNodeでは権限モデルが使えない
+}
+
+/** 用途: 'web'（Webサイト用・公開URL付き） / 'bot'（Bot用・常駐） */
+function scriptKind(script) {
+  return script && script.kind === 'bot' ? 'bot' : 'web';
+}
+
+function kindLimit(kind) {
+  return kind === 'bot' ? MAX_RUNNING_BOT : MAX_RUNNING_WEB;
+}
+
+function kindRuntimeMs(kind) {
+  return kind === 'bot' ? BOT_MAX_RUNTIME_MS : MAX_RUNTIME_MS;
+}
+
+function runningCountOfKind(kind) {
+  let count = 0;
+  for (const entry of running.values()) {
+    if (entry.kind === kind) count += 1;
+  }
+  return count;
+}
+
+/** このスクリプトが実際に使うランタイム種別（静的ならnull） */
+function runtimeKindOf(script) {
+  const effectiveType = script.type === 'zip' ? script.entryType : script.type;
+  if (effectiveType === 'python') return 'python';
+  if (effectiveType === 'javascript' || effectiveType === 'typescript') return 'node';
+  return null;
+}
+
+function runtimeSelectionOf(script) {
+  const kind = runtimeKindOf(script);
+  if (kind === 'node') return script.nodeVersion || 'auto';
+  if (kind === 'python') return script.pythonVersion || 'auto';
+  return null;
 }
 
 function pushLog(entry, text) {
@@ -570,10 +854,30 @@ function pushLog(entry, text) {
 
 function publicScript(script) {
   const run = running.get(script.id);
+  const kind = scriptKind(script);
+  const runtimeKind = runtimeKindOf(script);
+  const selection = runtimeSelectionOf(script);
+  const resolved = runtimeKind ? resolveRuntime(runtimeKind, selection) : null;
   return {
     id: script.id,
     name: script.name,
     type: script.type,
+    // 用途: web=Webサイト用（公開URL付き） / bot=Bot用（常駐・自動再起動可）
+    kind,
+    kindLabel: kind === 'bot' ? '🤖 Bot用（常駐）' : '🌐 Webサイト用',
+    nodeVersion: script.nodeVersion || 'auto',
+    pythonVersion: script.pythonVersion || 'auto',
+    runtimeKind,
+    runtimeSelection: selection,
+    runtimeLabel: !runtimeKind
+      ? '静的ファイル（ランタイム不要）'
+      : resolved.runtime
+        ? resolved.runtime.label
+        : `⚠️ 選択したバージョン（${selection}）は未インストール`,
+    runtimeAvailable: !runtimeKind || Boolean(resolved.runtime),
+    autoRestart: Boolean(script.autoRestart),
+    restartCount: run ? (run.restartCount || 0) : 0,
+    restarting: Boolean(run && run.restartTimer),
     typeLabel: script.type === 'zip'
       ? `Zipプロジェクト（${script.entryType === 'python' ? 'Python'
         : script.entryType === 'html' ? '静的サイト'
@@ -585,12 +889,12 @@ function publicScript(script) {
     uploadedAt: script.uploadedAt,
     running: Boolean(run),
     startedAt: run ? new Date(run.startedAt).toISOString() : null,
-    // Webアプリとして開けるURL（オーナー用）。起動中のみ
-    appUrl: run ? `/runner/app/${script.id}/` : null,
+    // Webアプリとして開けるURL（オーナー用・Webサイト用のみ）。起動中のみ
+    appUrl: run && kind === 'web' ? `/runner/app/${script.id}/` : null,
     port: run ? run.port : null,
-    // 公開設定（既定OFF）。公開中かつ起動中なら誰でも見られるURL
-    public: Boolean(script.public),
-    publicUrl: script.public ? `/app/${script.id}/` : null,
+    // 公開設定（既定OFF・Webサイト用のみ）。公開中かつ起動中なら誰でも見られるURL
+    public: kind === 'web' && Boolean(script.public),
+    publicUrl: kind === 'web' && script.public ? `/app/${script.id}/` : null,
     // 実行中でなくても直近ログを見られるよう、最後の実行ログを保持する
     logs: (run ? run.logs : (script.lastLogs || [])).slice(-MAX_LOG_LINES),
     lastExit: script.lastExit || null,
@@ -602,7 +906,10 @@ function listScripts() {
   return {
     scripts: scripts.map(publicScript),
     runningCount: running.size,
+    runningWeb: runningCountOfKind('web'),
+    runningBot: runningCountOfKind('bot'),
     formats: SUPPORTED_FORMATS,
+    runtimes: runtimeCatalog(),
     limits: {
       maxScriptBytes: MAX_SCRIPT_BYTES,
       maxStaticBytes: MAX_STATIC_BYTES,
@@ -611,7 +918,11 @@ function listScripts() {
       maxZipTotalBytes: MAX_ZIP_TOTAL_BYTES,
       maxScripts: MAX_SCRIPTS,
       maxRunning: MAX_RUNNING,
+      maxRunningWeb: MAX_RUNNING_WEB,
+      maxRunningBot: MAX_RUNNING_BOT,
       maxRuntimeMinutes: Math.round(MAX_RUNTIME_MS / 60000),
+      botMaxRuntimeMinutes: Math.round(BOT_MAX_RUNTIME_MS / 60000),
+      botMaxRestarts: BOT_MAX_RESTARTS,
       memoryMb: MEMORY_MB,
       permissionModel: Boolean(permissionFlag()),
       nodeVersion: process.versions.node,
@@ -626,7 +937,14 @@ function listScripts() {
  * 失敗したら {ok:false, error} を返す。
  * Zipは contentBase64（バイナリ）で受け取る。
  */
-function uploadScript(name, content, contentBase64) {
+function uploadScript(name, content, contentBase64, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const kind = opts.kind === 'bot' ? 'bot' : 'web';
+  const nodeVersion = normalizeRuntimeSelection('node', opts.nodeVersion);
+  const pythonVersion = normalizeRuntimeSelection('python', opts.pythonVersion);
+  if (!nodeVersion || !pythonVersion) {
+    return { ok: false, error: 'ランタイムバージョンの指定が正しくありません（例: auto / node-22 / python-3.11）' };
+  }
   const fileName = String(name || '').trim();
   const info = typeOfName(fileName);
   if (!info || fileName.length > 100 || /[/\\]/.test(fileName)) {
@@ -646,12 +964,20 @@ function uploadScript(name, content, contentBase64) {
     name: fileName,
     type: info.type,
     ext: info.ext,
+    kind,
+    nodeVersion,
+    pythonVersion,
+    autoRestart: kind === 'bot' && Boolean(opts.autoRestart),
     size: 0,
     uploadedAt: new Date().toISOString(),
     public: false, // 既定は非公開（オーナーのみ）
     lastLogs: [],
     lastExit: null,
   };
+  // 静的HTML/ファイルはWebサイト用のみ（Bot用にはできない）
+  if (kind === 'bot' && (info.type === 'html' || info.type === 'static')) {
+    return { ok: false, error: 'HTML・静的ファイルはWebサイト用のみです。Bot用にはJS/TS/Python/Zipコードを選んでください' };
+  }
 
   if (info.type === 'zip') {
     const buffer = Buffer.from(String(contentBase64 || ''), 'base64');
@@ -663,6 +989,9 @@ function uploadScript(name, content, contentBase64) {
     if (parsed.error) return { ok: false, error: parsed.error };
     const detected = detectZipEntry(parsed.files);
     if (detected.error) return { ok: false, error: detected.error };
+    if (kind === 'bot' && detected.entryType === 'html') {
+      return { ok: false, error: '入口がHTMLの静的サイトはWebサイト用のみです。Bot用にはJS/TS/Pythonが入口のZipを選んでください' };
+    }
     // Zip内のコードファイルは全部危険チェックする
     for (const file of parsed.files) {
       const fileInfo = typeOfName(file.name);
@@ -682,11 +1011,11 @@ function uploadScript(name, content, contentBase64) {
     );
     if (entryFile && (detected.entryType === 'javascript' || detected.entryType === 'typescript')) {
       const syntaxError = checkJsSyntax(
-        entryFile.data.toString('utf8'), path.posix.extname(detected.entry).toLowerCase(),
+        entryFile.data.toString('utf8'), path.posix.extname(detected.entry).toLowerCase(), nodeVersion,
       );
       if (syntaxError) return { ok: false, error: syntaxError };
     } else if (entryFile && detected.entryType === 'python') {
-      const syntaxError = checkPythonSyntax(entryFile.data.toString('utf8'));
+      const syntaxError = checkPythonSyntax(entryFile.data.toString('utf8'), pythonVersion);
       if (syntaxError) return { ok: false, error: syntaxError };
     }
     // 展開（パスはparseZipで検証済み。念のため展開先配下か再確認する）
@@ -721,10 +1050,10 @@ function uploadScript(name, content, contentBase64) {
     }
     // 構文チェック（実行はしない）
     if (info.type === 'javascript' || info.type === 'typescript') {
-      const syntaxError = checkJsSyntax(body, info.ext);
+      const syntaxError = checkJsSyntax(body, info.ext, nodeVersion);
       if (syntaxError) return { ok: false, error: syntaxError };
     } else if (info.type === 'python') {
-      const syntaxError = checkPythonSyntax(body);
+      const syntaxError = checkPythonSyntax(body, pythonVersion);
       if (syntaxError) return { ok: false, error: syntaxError };
     } else if (info.ext === '.json') {
       try { JSON.parse(body); } catch (err) {
@@ -767,6 +1096,8 @@ function allocatePort() {
 
 function finishEntry(script, entry, code, signal) {
   clearTimeout(entry.timer);
+  clearTimeout(entry.restartTimer);
+  entry.restartTimer = null;
   running.delete(script.id);
   const reason = entry.stopReason
     || (signal ? `停止しました（${signal}）` : `終了しました（終了コード ${code}）`);
@@ -778,8 +1109,12 @@ function finishEntry(script, entry, code, signal) {
 }
 
 function armAutoStop(script, entry) {
-  entry.timer = setTimeout(() => {
-    entry.stopReason = `実行時間の上限（${Math.round(MAX_RUNTIME_MS / 60000)}分）に達したため自動停止しました`;
+  clearTimeout(entry.timer);
+  const limitMs = kindRuntimeMs(entry.kind);
+  // setTimeoutの上限（約24.8日）を超えないよう、残り時間で再武装する
+  const remaining = entry.deadlineAt - Date.now();
+  if (remaining <= 0) {
+    entry.stopReason = `実行時間の上限（${Math.round(limitMs / 60000)}分）に達したため自動停止しました`;
     pushLog(entry, `[runner] ${entry.stopReason}`);
     if (entry.child) {
       entry.child.kill('SIGTERM');
@@ -787,49 +1122,32 @@ function armAutoStop(script, entry) {
     } else {
       finishEntry(script, entry, null, null);
     }
-  }, MAX_RUNTIME_MS);
+    return;
+  }
+  entry.timer = setTimeout(() => armAutoStop(script, entry), Math.min(remaining, 60 * 60 * 1000));
   entry.timer.unref();
 }
 
-async function runScript(id) {
-  const script = findScript(id);
-  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
-  if (running.has(script.id)) return { ok: false, error: 'すでに起動中です' };
-  if (running.size >= MAX_RUNNING) {
-    return { ok: false, error: `同時に起動できるのは${MAX_RUNNING}件までです` };
-  }
-  ensureDirs();
+/**
+ * プロセスを1回分起動して entry に紐づける。
+ * Bot用の自動再起動でも同じ entry（ログ・枠・期限）を引き継ぐ。
+ * 失敗したら {error}、成功したら {} を返す。
+ */
+async function spawnInto(script, entry) {
+  const kind = entry.kind;
   const work = workPath(script.id);
   fs.mkdirSync(work, { recursive: true });
   const isZip = script.type === 'zip';
   const effectiveType = isZip ? script.entryType : script.type;
   const rootDir = isZip ? projectRootPath(script) : work;
-  const entryPath = isZip
-    ? path.join(rootDir, script.entry)
-    : scriptPath(script);
+  const entryPath = isZip ? path.join(rootDir, script.entry) : scriptPath(script);
   const cwd = isZip ? rootDir : work;
   if (isZip && !fs.existsSync(entryPath)) {
-    return { ok: false, error: '展開済みファイルが見つかりません。再アップロードしてください' };
-  }
-
-  // 静的HTML/ファイル/静的サイト(Zip): プロセスは起動せず表示するだけ
-  if (effectiveType === 'html' || effectiveType === 'static') {
-    const entry = {
-      child: null, port: null, static: true,
-      startedAt: Date.now(), logs: [], logChars: 0, outputBytes: 0,
-      timer: null, stopReason: null,
-    };
-    running.set(script.id, entry);
-    pushLog(entry, `[runner] ${isZip ? `静的サイトを表示中です: ${script.name}（入口: ${script.entry}・${script.fileCount}ファイル）` : `静的ファイルを表示中です: ${script.name}`}（自動停止まで最大${Math.round(MAX_RUNTIME_MS / 60000)}分）`);
-    pushLog(entry, `[runner] オーナー用URL: /runner/app/${script.id}/`
-      + (script.public ? ` ／ 公開URL: /app/${script.id}/` : '（非公開。公開するには「公開する」を押してください）'));
-    armAutoStop(script, entry);
-    console.log(`HTML表示開始: ${script.name} (${script.id})`);
-    return { ok: true, script: publicScript(script) };
+    return { error: '展開済みファイルが見つかりません。再アップロードしてください' };
   }
 
   const port = await allocatePort();
-  if (!port) return { ok: false, error: 'ポートを確保できませんでした。もう一度お試しください' };
+  if (!port) return { error: 'ポートを確保できませんでした。もう一度お試しください' };
 
   // 環境変数は最小限だけ。BOT_TOKEN等の秘密情報は渡さない。
   // PORT / HOST はWebアプリ用（コード側は process.env.PORT / os.getenv("PORT") で読める）。
@@ -841,26 +1159,23 @@ async function runScript(id) {
     PORT: String(port),
     HOST: '127.0.0.1',
   };
+  const limitMs = kindRuntimeMs(kind);
 
   let command;
   let args;
   let env;
   let note;
   if (effectiveType === 'python') {
-    const py = pythonInfo();
-    if (!py.available) {
-      return {
-        ok: false,
-        error: 'この環境にはPython（python3）が見つからないため、Pythonファイルを実行できません。RenderのNode環境では通常python3が使えますが、見つからない場合は管理者に確認してください',
-      };
-    }
+    const resolved = resolveRuntime('python', script.pythonVersion || 'auto');
+    if (!resolved.runtime) return { error: resolved.error };
+    const py = resolved.runtime;
     command = py.bin;
     // リソース上限をかけてから本来のファイルを実行するラッパー。
     // sys.argv[1] にポートを渡す（sys.argv[0] はファイル名）。
     const wrapper = [
       'import resource, runpy, sys',
       `resource.setrlimit(resource.RLIMIT_AS, (${PYTHON_MEMORY_MB * 1024 * 1024}, ${PYTHON_MEMORY_MB * 1024 * 1024}))`,
-      `resource.setrlimit(resource.RLIMIT_CPU, (${Math.ceil(MAX_RUNTIME_MS / 1000) + 30}, ${Math.ceil(MAX_RUNTIME_MS / 1000) + 60}))`,
+      `resource.setrlimit(resource.RLIMIT_CPU, (${Math.ceil(limitMs / 1000) + 30}, ${Math.ceil(limitMs / 1000) + 60}))`,
       'resource.setrlimit(resource.RLIMIT_FSIZE, (10485760, 10485760))',
       'resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))',
       'target = sys.argv[1]',
@@ -875,22 +1190,24 @@ async function runScript(id) {
       PYTHONDONTWRITEBYTECODE: '1',
       PYTHONNOUSERSITE: '1',
     };
-    note = `Python ${py.version}・メモリ上限${PYTHON_MEMORY_MB}MB`;
+    note = `${py.label}・メモリ上限${PYTHON_MEMORY_MB}MB`;
   } else {
-    command = process.execPath;
+    const resolved = resolveRuntime('node', script.nodeVersion || 'auto');
+    if (!resolved.runtime) return { error: resolved.error };
+    const node = resolved.runtime;
+    command = node.bin;
     args = [`--max-old-space-size=${MEMORY_MB}`];
     if (effectiveType === 'typescript') {
       const entryExt = path.extname(entryPath).toLowerCase();
-      const stripFlag = tsFlag(entryExt);
+      const stripFlag = tsFlag(entryExt, node.version);
       if (!stripFlag) {
         return {
-          ok: false,
-          error: `このNode（${process.versions.node}）ではTypeScriptを実行できません。Node 22.6以降が必要です`,
+          error: `選択したNode（${node.version}）ではTypeScriptを実行できません。Node 22.6以降を選んでください`,
         };
       }
       args.push(stripFlag, '--no-warnings');
     }
-    const flag = permissionFlag();
+    const flag = permissionFlag(node.version);
     if (flag) {
       args.push(
         flag,
@@ -913,7 +1230,7 @@ async function runScript(id) {
       // discord.js等を解決できるよう、アプリのnode_modulesを参照先に入れる
       NODE_PATH: APP_NODE_MODULES,
     };
-    note = `${effectiveType === 'typescript' ? 'TypeScript・' : ''}メモリ上限${MEMORY_MB}MB${flag ? '・権限モデル有効' : '・⚠️このNodeでは権限モデルが使えません'}`;
+    note = `${node.label}${effectiveType === 'typescript' ? '・TypeScript' : ''}・メモリ上限${MEMORY_MB}MB${flag ? '・権限モデル有効' : '・⚠️このNodeでは権限モデルが使えません'}`;
   }
 
   let child;
@@ -925,19 +1242,21 @@ async function runScript(id) {
       detached: false,
     });
   } catch (err) {
-    return { ok: false, error: `起動できませんでした: ${err.message}` };
+    return { error: `起動できませんでした: ${err.message}` };
   }
 
-  const entry = {
-    child, port, static: false,
-    startedAt: Date.now(), logs: [], logChars: 0, outputBytes: 0,
-    timer: null, stopReason: null,
-  };
-  running.set(script.id, entry);
-  pushLog(entry, `[runner] 起動しました: ${script.name}${isZip ? `（入口: ${script.entry}・${script.fileCount}ファイル）` : ''}（自動停止まで最大${Math.round(MAX_RUNTIME_MS / 60000)}分・${note}）`);
-  pushLog(entry, `[runner] Webアプリの場合は PORT=${port}（HOST=127.0.0.1）で待ち受けてください。`
-    + `オーナー用URL: /runner/app/${script.id}/`
-    + (script.public ? ` ／ 公開URL: /app/${script.id}/` : '（非公開）'));
+  entry.child = child;
+  entry.port = port;
+  entry.spawnedAt = Date.now();
+  pushLog(entry, `[runner] ${entry.restartCount > 0 ? `再起動しました（${entry.restartCount}回目）` : '起動しました'}: ${script.name}`
+    + `${isZip ? `（入口: ${script.entry}・${script.fileCount}ファイル）` : ''}`
+    + `（${kind === 'bot' ? '🤖 Bot用・常駐' : '🌐 Webサイト用'}・自動停止まで最大${Math.round(limitMs / 60000)}分・${note}`
+    + `${kind === 'bot' && script.autoRestart ? `・自動再起動ON（最大${BOT_MAX_RESTARTS}回）` : ''}）`);
+  if (kind === 'web') {
+    pushLog(entry, `[runner] Webアプリの場合は PORT=${port}（HOST=127.0.0.1）で待ち受けてください。`
+      + `オーナー用URL: /runner/app/${script.id}/`
+      + (script.public ? ` ／ 公開URL: /app/${script.id}/` : '（非公開）'));
+  }
 
   const onData = (chunk) => {
     entry.outputBytes += chunk.length;
@@ -951,14 +1270,93 @@ async function runScript(id) {
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
 
-  armAutoStop(script, entry);
-
   child.on('error', (err) => {
     pushLog(entry, `[runner] 起動エラー: ${err.message}`);
   });
-  child.on('exit', (code, signal) => finishEntry(script, entry, code, signal));
+  child.on('exit', (code, signal) => {
+    entry.child = null;
+    // Bot用・自動再起動ONで、予期しない終了（手動停止・上限停止以外）なら再起動する
+    const ranMs = Date.now() - (entry.spawnedAt || entry.startedAt);
+    if (ranMs > 5 * 60 * 1000) entry.restartCount = 0; // 長く動いたら回数をリセット
+    const canRestart = kind === 'bot' && script.autoRestart && !entry.stopReason
+      && entry.restartCount < BOT_MAX_RESTARTS
+      && Date.now() < entry.deadlineAt;
+    if (!canRestart) {
+      finishEntry(script, entry, code, signal);
+      return;
+    }
+    entry.restartCount += 1;
+    const delaySec = Math.min(60, 5 * (2 ** (entry.restartCount - 1)));
+    pushLog(entry, `[runner] 終了しました（終了コード ${code}${signal ? ` / ${signal}` : ''}）。`
+      + `${delaySec}秒後に自動再起動します（${entry.restartCount}/${BOT_MAX_RESTARTS}回目）`);
+    script.lastLogs = entry.logs.slice(-MAX_LOG_LINES);
+    try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+    entry.restartTimer = setTimeout(async () => {
+      entry.restartTimer = null;
+      if (entry.stopReason || !running.has(script.id)) return;
+      const result = await spawnInto(script, entry);
+      if (result.error) {
+        entry.stopReason = `自動再起動できませんでした: ${result.error}`;
+        finishEntry(script, entry, null, null);
+      }
+    }, delaySec * 1000);
+    entry.restartTimer.unref();
+  });
 
-  console.log(`スクリプト起動: ${script.name} (${script.id}) pid=${child.pid} port=${port}`);
+  console.log(`スクリプト起動: ${script.name} (${script.id}) kind=${kind} pid=${child.pid} port=${port}`);
+  return {};
+}
+
+async function runScript(id) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  if (running.has(script.id)) return { ok: false, error: 'すでに起動中です' };
+  const kind = scriptKind(script);
+  if (runningCountOfKind(kind) >= kindLimit(kind)) {
+    return {
+      ok: false,
+      error: `${kind === 'bot' ? '🤖 Bot用' : '🌐 Webサイト用'}で同時に起動できるのは${kindLimit(kind)}件までです`
+        + '（もう一方の枠は別に使えます。環境変数 SCRIPT_MAX_RUNNING_WEB / SCRIPT_MAX_RUNNING_BOT で変更できます）',
+    };
+  }
+  ensureDirs();
+  const work = workPath(script.id);
+  fs.mkdirSync(work, { recursive: true });
+  const isZip = script.type === 'zip';
+  const effectiveType = isZip ? script.entryType : script.type;
+  if (isZip && !fs.existsSync(path.join(projectRootPath(script), script.entry))) {
+    return { ok: false, error: '展開済みファイルが見つかりません。再アップロードしてください' };
+  }
+  if (kind === 'bot' && (effectiveType === 'html' || effectiveType === 'static')) {
+    return { ok: false, error: 'HTML・静的ファイルはWebサイト用のみです。用途をWebサイト用に変えてください' };
+  }
+
+  const entry = {
+    child: null, port: null, static: false, kind,
+    startedAt: Date.now(), spawnedAt: null,
+    deadlineAt: Date.now() + kindRuntimeMs(kind),
+    logs: [], logChars: 0, outputBytes: 0,
+    timer: null, restartTimer: null, restartCount: 0, stopReason: null,
+  };
+  running.set(script.id, entry);
+
+  // 静的HTML/ファイル/静的サイト(Zip): プロセスは起動せず表示するだけ
+  if (effectiveType === 'html' || effectiveType === 'static') {
+    entry.static = true;
+    pushLog(entry, `[runner] ${isZip ? `静的サイトを表示中です: ${script.name}（入口: ${script.entry}・${script.fileCount}ファイル）` : `静的ファイルを表示中です: ${script.name}`}（自動停止まで最大${Math.round(MAX_RUNTIME_MS / 60000)}分）`);
+    pushLog(entry, `[runner] オーナー用URL: /runner/app/${script.id}/`
+      + (script.public ? ` ／ 公開URL: /app/${script.id}/` : '（非公開。公開するには「公開する」を押してください）'));
+    armAutoStop(script, entry);
+    console.log(`HTML表示開始: ${script.name} (${script.id})`);
+    return { ok: true, script: publicScript(script) };
+  }
+
+  const result = await spawnInto(script, entry);
+  if (result.error) {
+    running.delete(script.id);
+    return { ok: false, error: result.error };
+  }
+  armAutoStop(script, entry);
   return { ok: true, script: publicScript(script) };
 }
 
@@ -969,6 +1367,8 @@ function stopScript(id) {
   if (!entry) return { ok: false, error: '起動していません' };
   entry.stopReason = 'オーナーが停止しました';
   pushLog(entry, '[runner] 停止します…');
+  clearTimeout(entry.restartTimer);
+  entry.restartTimer = null;
   if (entry.child) {
     entry.child.kill('SIGTERM');
     setTimeout(() => { try { entry.child.kill('SIGKILL'); } catch { /* 終了済み */ } }, 5000).unref();
@@ -979,12 +1379,61 @@ function stopScript(id) {
 }
 
 /**
- * 公開ON/OFF（オーナーのみがAPI経由で呼ぶ）。
+ * 用途・ランタイムバージョン・自動再起動の設定変更（オーナーのみ）。
+ * 起動中でも変更でき、次回起動（自動再起動含む）から反映される。
+ * ただし用途変更は枠が変わるため停止中のみ。
+ */
+function configureScript(id, options) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  const opts = options && typeof options === 'object' ? options : {};
+  const nextKind = opts.kind === undefined ? scriptKind(script) : (opts.kind === 'bot' ? 'bot' : 'web');
+  if (nextKind !== scriptKind(script) && running.has(script.id)) {
+    return { ok: false, error: '用途（Webサイト用／Bot用）の変更は停止中のみできます。先に停止してください' };
+  }
+  const effectiveType = script.type === 'zip' ? script.entryType : script.type;
+  if (nextKind === 'bot' && (effectiveType === 'html' || effectiveType === 'static')) {
+    return { ok: false, error: 'HTML・静的ファイルはWebサイト用のみです' };
+  }
+  const nodeVersion = opts.nodeVersion === undefined
+    ? (script.nodeVersion || 'auto')
+    : normalizeRuntimeSelection('node', opts.nodeVersion);
+  const pythonVersion = opts.pythonVersion === undefined
+    ? (script.pythonVersion || 'auto')
+    : normalizeRuntimeSelection('python', opts.pythonVersion);
+  if (!nodeVersion || !pythonVersion) {
+    return { ok: false, error: 'ランタイムバージョンの指定が正しくありません（例: auto / node-22 / python-3.11）' };
+  }
+  script.kind = nextKind;
+  script.nodeVersion = nodeVersion;
+  script.pythonVersion = pythonVersion;
+  if (opts.autoRestart !== undefined) script.autoRestart = Boolean(opts.autoRestart);
+  if (nextKind !== 'bot') {
+    script.autoRestart = false;
+  } else {
+    script.public = false; // Bot用は公開URLなし
+  }
+  try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+  const pub = publicScript(script);
+  return {
+    ok: true,
+    message: `「${script.name}」の設定を保存しました（${pub.kindLabel}・${pub.runtimeLabel}`
+      + `${script.autoRestart ? '・自動再起動ON' : ''}）`
+      + (running.has(script.id) ? '。次回起動から反映されます' : ''),
+    script: pub,
+  };
+}
+
+/**
+ * 公開ON/OFF（オーナーのみがAPI経由で呼ぶ）。Webサイト用のみ。
  * 公開ONのときは未起動なら自動で起動する。
  */
 async function setPublic(id, isPublic) {
   const script = findScript(id);
   if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  if (scriptKind(script) !== 'web') {
+    return { ok: false, error: '公開URLはWebサイト用のみです。Bot用（常駐）は公開できません' };
+  }
   script.public = Boolean(isPublic);
   try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
   if (script.public && !running.has(script.id)) {
@@ -1031,7 +1480,7 @@ function getScriptLogs(id) {
 
 function isPublicRunning(id) {
   const script = findScript(id);
-  return Boolean(script && script.public && running.has(script.id));
+  return Boolean(script && scriptKind(script) === 'web' && script.public && running.has(script.id));
 }
 
 // ---------- Webアプリ表示（プロキシ／静的HTML） ----------
@@ -1076,8 +1525,8 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
   const entry = script ? running.get(script.id) : null;
 
   if (mode === 'public') {
-    // 非公開・未起動・不存在は区別せず404（存在を漏らさない）
-    if (!script || !script.public || !entry) {
+    // 非公開・未起動・不存在・Bot用は区別せず404（存在を漏らさない）
+    if (!script || scriptKind(script) !== 'web' || !script.public || !entry) {
       sendAppHtml(res, 404, '見つかりません', 'このページは公開されていないか、停止中です。');
       return true;
     }
@@ -1087,6 +1536,9 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
     }
   } else if (!script) {
     sendAppHtml(res, 404, '見つかりません', 'そのファイルはありません。');
+    return true;
+  } else if (scriptKind(script) !== 'web') {
+    sendAppHtml(res, 404, '見つかりません', 'Bot用（常駐）にはWeb表示URLがありません。ログは /runner で確認できます。');
     return true;
   } else if (!entry) {
     sendAppHtml(res, 503, '停止中です', 'このアプリは起動していません。/runner から「起動」を押してください。');
@@ -1260,7 +1712,10 @@ module.exports = {
   uploadScript,
   runScript,
   stopScript,
+  configureScript,
   setPublic,
+  runtimeCatalog,
+  resolveRuntime,
   deleteScript,
   getScriptLogs,
   isPublicRunning,
