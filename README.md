@@ -222,9 +222,12 @@ Discordのコマンドではなく、Webページからも同じ追加ができ�
 JavaScript / TypeScript / Python / HTML・CSS・JSON等の静的ファイル / Zipプロジェクトを投げ込んで起動しておける専用ページです（v1.13.0でZip・TypeScript・静的ファイル対応）。ページ内に対応形式一覧が表示されます。ブラウザで `https://あなたのRenderのURL/runner` を開きます。
 
 - **オーナー認証しないと使えません**。Discord公式OAuthでログインし、オーナーID（`OWNER_ID`）と一致した場合だけ利用できます。サーバー管理者を含むそれ以外のアカウントは一切使えません（画面だけでなくAPI側でもオーナー判定を必須にしています）
-- ファイルのアップロード（単体コード256KB・静的ファイル1MB・Zip 2MBまで・保存20件まで）またはコード貼り付け。対応形式: JavaScript（.js/.mjs/.cjs）、TypeScript（.ts/.mts/.cts/.tsx、Nodeの型除去で実行。Node 22.6以降が必要）、Python（.py）、HTML（.html/.htm）、静的ファイル（.css/.json/.txt/.md/.xml/.svg/.csv） → 「起動」「停止」ボタン、ログ表示（5秒ごとに自動更新）、Bot稼働状況もこのページにまとまっています
+- ファイルのアップロード（単体コード256KB・静的ファイル1MB・Zip 2MBまで・保存50件まで）またはコード貼り付け。対応形式: JavaScript（.js/.mjs/.cjs）、TypeScript（.ts/.mts/.cts/.tsx、Nodeの型除去で実行。Node 22.6以降が必要）、Python（.py）、HTML（.html/.htm）、静的ファイル（.css/.json/.txt/.md/.xml/.svg/.csv） → 「起動」「停止」ボタン、ログ表示（5秒ごとに自動更新）、Bot稼働状況もこのページにまとまっています
 - **Zipプロジェクト（.zip）**: 展開してエントリーポイントを自動検出します（package.jsonの`main`/`start` → index.js / server.js / app.js / main.js → index.ts等 → main.py / app.py / server.py → index.html / public/index.html / dist/index.html の順）。複数ファイル構成のWebアプリ（相対パスの静的ファイル参照可）や静的サイト（CSS/JS/画像/JSON等の配信・SPAフォールバック付き）も動きます。Zip内は200ファイル・展開後合計5MB・1ファイル2MBまで。Zip Slip（`../`等の脱出パス）・シンボリックリンク・実行ファイル（.exe/.dll/.sh等）・`.env`・パスワード付き/Zip64はブロックされます。Zip内のJS/TS/Pythonは全ファイル危険操作チェックされます
-- **Python**: 環境に `python3` があれば実行できます（RenderのNode環境では通常使えます。見つからない場合は画面にその旨が表示され、起動時にエラーになります。環境変数 `PYTHON_BIN` で実行ファイルを指定もできます）。使えるのは標準ライブラリのみです（pipインストールはできません）
+- **用途を分けて同時実行（v1.16.0〜）**: アップロード時に「🌐 Webサイト用（公開URL付き）」か「🤖 Bot用・常駐（長時間稼働・公開URLなし）」かを選びます。同時起動枠は別々で、既定で各5件（合計10件）まで同時に動かせます（環境変数 `SCRIPT_MAX_RUNNING_WEB` / `SCRIPT_MAX_RUNNING_BOT` で変更可）。一覧も用途ごとに分かれて表示され、停止中なら後から用途を変更できます。HTML・静的ファイルはWebサイト用のみです
+- **Bot用（常駐）**: 実行時間上限は既定24時間（環境変数 `SCRIPT_BOT_MAX_RUNTIME_MINUTES` で変更可）。「クラッシュしたら自動再起動する」をONにすると、予期しない終了時に待ち時間を延ばしながら最大10回まで自動再起動します（環境変数 `SCRIPT_BOT_MAX_RESTARTS`。手動停止・上限停止では再起動しません。5分以上安定稼働すると回数はリセットされます）
+- **ランタイムバージョン選択（最新〜過去・v1.16.0〜）**: Node.js / Python とも、アップロード時と一覧の設定欄でバージョンを選べます。環境にある実行ファイルを自動検出します（現在のNode、nvm / fnm / Volta / n のフォルダ、pyenv、PATH上の `node` / `node22` / `python3.11` 等。環境変数 `NODE_BINS` / `PYTHON_BINS`（カンマ区切り）や従来の `NODE_BIN` / `PYTHON_BIN` でも追加指定できます）。Node 24/22/20/18/16、Python 3.13〜3.8 のうち未インストールのものは「⚠️未インストール」と表示され、選んだまま起動すると使えるバージョン一覧付きでエラーになります（自動ダウンロードはしません）。TypeScriptは選択したNodeが22.6以降のときだけ実行できます。古いNode（20未満）では権限モデルが使えないため、その旨がログに表示されます
+- **Python**: 環境に `python3` があれば実行できます（RenderのNode環境では通常使えます。見つからない場合は画面にその旨が表示され、起動時にエラーになります）。使えるのは標準ライブラリのみです（pipインストールはできません）
 - **Webアプリ**: 起動時に空きポートを割り当て、環境変数 `PORT` / `HOST=127.0.0.1`（と引数 JS: `process.argv[2]`、Python: `sys.argv[1]`）で渡します。コードがそのポートでWebサーバーを起動すれば、「Webで開く」ボタン／オーナー用URL `https://あなたのRenderのURL/runner/app/<id>/` で開けます。静的HTML/ファイル/静的サイト（Zip）は起動するだけでそのまま表示・配信されます。アプリ内のリンクは相対パスにしてください（絶対パス `/xxx` はプロキシのプレフィックス外に出てしまいます）。WebSocketは未対応です
 - **Web公開**: **既定は非公開**（オーナーのみ）です。一覧の「公開する」を押した場合だけ、認証なしで誰でも見られる公開URL `https://あなたのRenderのURL/app/<id>/` が有効になります（未起動なら自動で起動します）。公開中はURLが表示され、コピーもできます。「公開を止める」ですぐに非公開に戻ります（停止中・非公開の公開URLは404になります）。⚠️ 公開したWebアプリ/HTMLはURLを知っている人全員が見られます。個人情報や管理機能を含むものは公開しないでください
 - 安全対策:
@@ -232,7 +235,7 @@ JavaScript / TypeScript / Python / HTML・CSS・JSON等の静的ファイル / Z
   - 作業フォルダはスクリプトごとに分離（`data/scripts/work/<id>/`）。JSはNodeの権限モデルが使えるバージョンでは、ファイル読み書きを作業フォルダ等に制限し、子プロセス起動も禁止します。Pythonは隔離モード（`-I`）＋リソース上限（メモリ・CPU・ファイルサイズ等）で起動します
   - ファイル削除（JS: `fs.rm` 等、Python: `os.remove` / `shutil.rmtree` 等）・子プロセス（`child_process` / `subprocess` / `os.system` 等）・環境変数参照（`process.env` / `os.environ` 等、PORT/HOST以外）・`eval` / `exec` など危険な操作を含むコードはアップロード時にブロックされます
   - プロキシでは管理セッションCookie等をアプリへ渡さず、HTML応答にはCSP sandboxを付けて、公開ページのスクリプトから管理APIを操作できないようにしています。公開URLにはIPごとのレート制限（1分120回）とリクエストサイズ上限（5MB）があります
-  - 自動停止: 実行時間は最大60分（環境変数 `SCRIPT_MAX_RUNTIME_MINUTES` で変更可）、メモリ上限 JS 128MB / Python 512MB、同時起動は3件まで、ログ出力が多すぎる場合も停止します（公開中でも自動停止すると公開URLは404になります）
+  - 自動停止: 実行時間はWebサイト用 最大60分（環境変数 `SCRIPT_MAX_RUNTIME_MINUTES`）/ Bot用 最大24時間（`SCRIPT_BOT_MAX_RUNTIME_MINUTES`）、メモリ上限 JS 128MB（`SCRIPT_MEMORY_MB`）/ Python 512MB、同時起動はWebサイト用・Bot用 各5件まで（別枠）、ログ出力が多すぎる場合も停止します（公開中でも自動停止すると公開URLは404になります）
   - JSは `require('discord.js')` など、Botのライブラリは使えます（CommonJS形式）
 - ⚠️ ネットワーク通信までは制限できません。**信頼できる自分のコードだけ**をアップロードしてください。アップロードしたファイルは `data/scripts/` に保存されます（Render無料枠の再起動・再デプロイで消える場合があります）
 
