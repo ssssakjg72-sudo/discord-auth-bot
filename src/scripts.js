@@ -57,6 +57,20 @@ const { spawn, spawnSync } = require('child_process');
  * - 自動停止: 実行時間上限（既定60分）・メモリ上限・
  *   ログは直近分だけ保持し、出力が多すぎる場合は停止する
  *
+ * 依存パッケージ（インストールと前提ツール）:
+ * - Zip内の package.json（dependencies）があれば、プロジェクトフォルダ内へ
+ *   npm install できる（--ignore-scripts でライフサイクルスクリプト無効化。
+ *   file:/git:/URL指定は拒否）。インストール先はそのZipの node_modules のみ
+ * - Zip内の requirements.txt があれば、プロジェクトフォルダ内に .venv を作り
+ *   pip install できる（--only-binary=:all: でソースビルド＝任意コード実行を
+ *   防ぐ。URL/VCS/ローカルパス/オプション行は拒否）
+ * - 「📦 インストール」ボタン、または自動インストールONなら起動前に自動実行し
+ *   完了後に起動する。package.json / requirements.txt を変更すると
+ *   「要再インストール」表示になる。Node/Pythonバージョン選択と連動し、
+ *   npm / pip / venv が無い・engines / requires-python を満たさない場合は
+ *   画面とログに分かりやすく表示する
+ * - インストールにも時間・出力・容量上限があり、オーナー専用APIからだけ実行できる
+ *
  * ピング確認・途中変更:
  * - 実行中WebアプリはHTTP応答時間、Bot用はプロセス稼働状態と
  *   最終ログ時刻を表示する（手動ピングボタン付き。Webは自動でも定期確認）
@@ -113,6 +127,12 @@ const MAX_LOG_CHARS = 64 * 1024;
 const MAX_OUTPUT_BYTES = 5 * 1024 * 1024; // 出力しすぎたら停止
 const MAX_PROXY_BODY_BYTES = 5 * 1024 * 1024;
 const PUBLIC_RATE_LIMIT = 120; // 公開URL: 1分あたりIPごと
+// 依存パッケージのインストール上限（時間・容量・同時実行・件数）
+const INSTALL_TIMEOUT_MS = envInt('SCRIPT_INSTALL_TIMEOUT_MINUTES', 5, 1, 15) * 60 * 1000;
+const DEPS_MAX_BYTES = envInt('SCRIPT_DEPS_MAX_MB', 200, 10, 2000) * 1024 * 1024;
+const MAX_INSTALLS = envInt('SCRIPT_MAX_INSTALLS', 1, 1, 5);
+const MAX_DEPS_PACKAGES = envInt('SCRIPT_MAX_DEPS_PACKAGES', 100, 1, 500);
+const MAX_INSTALL_OUTPUT_BYTES = 2 * 1024 * 1024;
 
 const TYPES = {
   '.js': { type: 'javascript', label: 'JavaScript' },
@@ -139,10 +159,10 @@ const TYPES = {
 const SUPPORTED_FORMATS = [
   { label: 'JavaScript', exts: '.js / .mjs / .cjs', note: 'Nodeで実行。Webアプリ可' },
   { label: 'TypeScript', exts: '.ts / .mts / .cts / .tsx', note: 'Nodeの型除去で実行（enum等は変換モード対応範囲）' },
-  { label: 'Python', exts: '.py', note: '標準ライブラリのみ。Webアプリ可' },
+  { label: 'Python', exts: '.py', note: '標準ライブラリ＋Zip内requirements.txtをpipインストール可。Webアプリ可' },
   { label: 'HTML', exts: '.html / .htm', note: '静的ページとして表示' },
   { label: 'CSS / JSON / テキスト等', exts: '.css / .json / .txt / .md / .xml / .svg / .csv', note: '静的ファイルとして配信' },
-  { label: 'Zipプロジェクト', exts: '.zip', note: '展開して入口を自動検出。複数ファイルのWebアプリ・静的サイト可' },
+  { label: 'Zipプロジェクト', exts: '.zip', note: '展開して入口を自動検出。package.json / requirements.txt の依存インストール可' },
 ];
 
 const MIME_TYPES = {
@@ -769,6 +789,10 @@ function loadMeta() {
         nodeVersion: normalizeRuntimeSelection('node', s.nodeVersion) || 'auto',
         pythonVersion: normalizeRuntimeSelection('python', s.pythonVersion) || 'auto',
         autoRestart: Boolean(s.autoRestart),
+        autoInstall: s.autoInstall !== false,
+        depsState: s.depsState && typeof s.depsState === 'object' ? s.depsState : {},
+        lastInstall: s.lastInstall || null,
+        lastInstallLogs: Array.isArray(s.lastInstallLogs) ? s.lastInstallLogs.slice(-MAX_LOG_LINES) : [],
         public: s.kind === 'bot' ? false : Boolean(s.public),
       }));
     }
@@ -783,6 +807,7 @@ function saveMeta(scripts) {
 
 let scripts = loadMeta(); // [{id, name, type, ext, size, uploadedAt, public, lastLogs, lastExit}]
 const running = new Map(); // id -> {child|null, port, static, startedAt, logs, ...}
+const installs = new Map(); // id -> 依存インストール実行中 {child, logs, autoStart, ...}
 const publicHits = new Map(); // `${ip}:${id}` -> [timestamps]
 
 function scriptPath(script) {
@@ -862,6 +887,659 @@ function pushLog(entry, text) {
   }
 }
 
+// ---------- 依存パッケージ（npm / pip）と前提ツール ----------
+//
+// Zipプロジェクトの package.json（dependencies）と requirements.txt を読み取り、
+// プロジェクトフォルダ内だけにインストールする。
+// - npm: node_modules/ へ。--ignore-scripts でライフサイクルスクリプトを無効化
+// - pip: .venv/ へ。--only-binary=:all: でソースビルド（setup.py実行）を防ぐ
+// - file:/git:/URL等の外部参照は拒否し、レジストリのパッケージだけ許可する
+// - 選択したNode/Pythonバージョンと連動し、npm/pip/venvの有無や
+//   engines / requires-python の不足は画面・ログに表示する
+
+const toolProbeCache = new Map();
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text)).digest('hex');
+}
+
+function compareSemver(a, b) {
+  const pa = String(a).split('.').map((n) => Number(n) || 0);
+  const pb = String(b).split('.').map((n) => Number(n) || 0);
+  for (let i = 0; i < 3; i += 1) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+/** engines / requires-python の簡単な範囲チェック（不明な形式は満たす扱い） */
+function satisfiesVersion(version, range) {
+  const text = String(range || '').trim();
+  if (!text || text === '*' || text.toLowerCase() === 'latest') return true;
+  return text.split('||').some((part) => part.trim().split(/\s+/).filter(Boolean).every((token) => {
+    const match = token.match(/^(\^|~|>=|<=|>|<|=)?v?(\d+)(?:\.(\d+|x|X|\*))?(?:\.(\d+|x|X|\*))?$/);
+    if (!match) return true; // 解釈できない指定は警告しない
+    const [, op = '=', major, minorRaw, patchRaw] = match;
+    const minor = minorRaw && !/x|\*/i.test(minorRaw) ? Number(minorRaw) : null;
+    const patch = patchRaw && !/x|\*/i.test(patchRaw) ? Number(patchRaw) : null;
+    const base = `${major}.${minor || 0}.${patch || 0}`;
+    const cmp = compareSemver(version, base);
+    if (op === '>=') return cmp >= 0;
+    if (op === '>') return cmp > 0;
+    if (op === '<=') return cmp <= 0;
+    if (op === '<') return cmp < 0;
+    if (op === '^') {
+      const [vMajor] = String(version).split('.').map(Number);
+      return cmp >= 0 && vMajor === Number(major);
+    }
+    if (op === '~') {
+      const [vMajor, vMinor] = String(version).split('.').map(Number);
+      return cmp >= 0 && vMajor === Number(major) && (minor === null || vMinor === minor);
+    }
+    // = / 裸のバージョン（x指定はその桁まで一致）
+    const [vMajor, vMinor, vPatch] = String(version).split('.').map(Number);
+    if (vMajor !== Number(major)) return false;
+    if (minor !== null && vMinor !== minor) return false;
+    if (patch !== null && vPatch !== patch) return false;
+    return true;
+  }));
+}
+
+function findInPath(name) {
+  if (!name || name.includes('/')) return name;
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    const full = path.join(dir, name);
+    try { fs.accessSync(full, fs.constants.X_OK); return full; } catch { /* 次へ */ }
+  }
+  return name;
+}
+
+function probeTool(cacheKey, command, args) {
+  if (toolProbeCache.has(cacheKey)) return toolProbeCache.get(cacheKey);
+  let result = { available: false, version: null };
+  try {
+    const run = spawnSync(command, args, { encoding: 'utf8', timeout: 8000 });
+    const text = `${run.stdout || ''}${run.stderr || ''}`.trim();
+    if (run.status === 0) {
+      const version = parseVersion(text) || (text.match(/\d+\.\d+/) || [null])[0];
+      result = {
+        available: true,
+        version: version && typeof version === 'object'
+          ? `${version.major}.${version.minor}.${version.patch}` : version,
+      };
+    }
+  } catch { /* 使えない */ }
+  toolProbeCache.set(cacheKey, result);
+  return result;
+}
+
+/** 選択したNodeで使えるnpm（同梱npm-cli.jsをそのNodeで実行するのが最優先） */
+function npmToolFor(nodeRuntime) {
+  if (!nodeRuntime) {
+    return { available: false, label: 'npm', message: 'Node.jsが見つからないためnpmも使えません' };
+  }
+  const binDir = path.dirname(nodeRuntime.bin);
+  const cli = path.join(binDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  const candidates = [];
+  if (fs.existsSync(cli)) candidates.push({ command: nodeRuntime.bin, prefixArgs: [cli] });
+  const adjacent = path.join(binDir, 'npm');
+  if (fs.existsSync(adjacent)) candidates.push({ command: adjacent, prefixArgs: [] });
+  candidates.push({ command: findInPath('npm'), prefixArgs: [] });
+  for (const cand of candidates) {
+    const probe = probeTool(
+      `npm:${cand.command}:${cand.prefixArgs.join(' ')}`,
+      cand.command,
+      [...cand.prefixArgs, '--version'],
+    );
+    if (probe.available) {
+      return {
+        available: true,
+        label: `npm ${probe.version || ''}`.trim(),
+        version: probe.version,
+        command: cand.command,
+        prefixArgs: cand.prefixArgs,
+      };
+    }
+  }
+  return {
+    available: false,
+    label: 'npm',
+    message: `選択したNode（${nodeRuntime.label}）で使えるnpmが見つかりません。`
+      + 'Node.js公式配布版（npm同梱）を入れるか、別のNodeバージョンを選んでください',
+  };
+}
+
+/** 選択したPythonで pip / venv が使えるか */
+function pythonToolFor(pyRuntime) {
+  if (!pyRuntime) {
+    return { available: false, label: 'pip / venv', message: 'Pythonが見つからないためpipも使えません' };
+  }
+  const pip = probeTool(`pip:${pyRuntime.bin}`, pyRuntime.bin, ['-m', 'pip', '--version']);
+  const venv = probeTool(
+    `venv:${pyRuntime.bin}`, pyRuntime.bin,
+    ['-c', 'import venv, ensurepip; print("1.0.0")'],
+  );
+  if (pip.available && venv.available) {
+    return {
+      available: true,
+      label: `pip ${pip.version || ''} / venv`.trim(),
+      version: pip.version,
+    };
+  }
+  const missing = [!pip.available && 'pip', !venv.available && 'venv（ensurepip）']
+    .filter(Boolean).join(' と ');
+  return {
+    available: false,
+    label: 'pip / venv',
+    message: `選択したPython（${pyRuntime.label}）で ${missing} が使えません。`
+      + 'pip/venv入りのPythonを入れるか、別のPythonバージョンを選んでください'
+      + '（Debian/Ubuntuでは python3-pip / python3-venv パッケージが必要です）',
+  };
+}
+
+function readTextIfExists(filePath, maxBytes = 256 * 1024) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+const NPM_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
+const NPM_BAD_SPEC_RE = /^(?:file|link|workspace|portal|catalog|git|git\+|github|gitlab|bitbucket|https?|ftp):/i;
+
+function parseNpmDeps(rootDir, script) {
+  const pkgPath = path.join(rootDir, 'package.json');
+  const raw = readTextIfExists(pkgPath);
+  if (raw === null) return null;
+  let pkg;
+  try {
+    pkg = JSON.parse(raw);
+  } catch (err) {
+    return { present: true, error: `package.json の形式エラー: ${err.message}`, packages: [] };
+  }
+  const deps = pkg && typeof pkg.dependencies === 'object' && pkg.dependencies
+    ? pkg.dependencies : {};
+  const packages = Object.entries(deps).map(([name, spec]) => ({
+    name, spec: String(spec),
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  const devCount = pkg && typeof pkg.devDependencies === 'object' && pkg.devDependencies
+    ? Object.keys(pkg.devDependencies).length : 0;
+  const errors = [];
+  if (packages.length > MAX_DEPS_PACKAGES) {
+    errors.push(`dependenciesが多すぎます（上限${MAX_DEPS_PACKAGES}件）`);
+  }
+  for (const { name, spec } of packages) {
+    if (!NPM_NAME_RE.test(name) || name.length > 214) {
+      errors.push(`不正なパッケージ名です: ${name}`);
+    } else if (!spec || spec.length > 200 || NPM_BAD_SPEC_RE.test(spec.trim())
+      || /[/\\]/.test(spec.trim().replace(/^npm:/, ''))) {
+      errors.push(`安全のため使えない指定です: ${name}: ${spec}`
+        + '（file:/git:/URL指定は不可。npmレジストリのバージョン範囲だけ使えます）');
+    }
+  }
+  const resolved = resolveRuntime('node', script.nodeVersion || 'auto');
+  const warnings = [];
+  const enginesNode = pkg && pkg.engines && typeof pkg.engines.node === 'string'
+    ? pkg.engines.node : null;
+  if (enginesNode && resolved.runtime
+    && !satisfiesVersion(resolved.runtime.version, enginesNode)) {
+    warnings.push(`package.json の engines.node（${enginesNode}）を、選択中の`
+      + `${resolved.runtime.label} が満たしていません。動かない場合はNodeバージョンを変えてください`);
+  }
+  if (devCount > 0) {
+    warnings.push(`devDependencies（${devCount}件）はインストールしません（Bot実行に必要なものは dependencies に入れてください）`);
+  }
+  const hash = sha256(JSON.stringify({
+    deps: packages,
+    node: resolved.runtime ? resolved.runtime.version : (script.nodeVersion || 'auto'),
+  }));
+  const installedDir = path.join(rootDir, 'node_modules');
+  const state = (script.depsState && script.depsState.npm) || {};
+  const installed = packages.length === 0
+    || (state.hash === hash && fs.existsSync(installedDir));
+  return {
+    present: true,
+    manifest: 'package.json',
+    packages,
+    count: packages.length,
+    hash,
+    installed,
+    needsInstall: packages.length > 0 && !installed,
+    error: errors.length ? errors.join(' / ') : null,
+    warnings,
+    tool: packages.length ? npmToolFor(resolved.runtime) : null,
+    runtimeLabel: resolved.runtime ? resolved.runtime.label : null,
+    runtimeError: resolved.error || null,
+    installedAt: state.installedAt || null,
+  };
+}
+
+function parsePipDeps(rootDir, script) {
+  const reqPath = path.join(rootDir, 'requirements.txt');
+  const raw = readTextIfExists(reqPath);
+  if (raw === null) return null;
+  const packages = [];
+  const errors = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.replace(/\s+#.*$/, '').trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('-')) {
+      errors.push(`requirements.txt のオプション行は使えません: ${line}`);
+      continue;
+    }
+    if (/(?:https?|git|hg|svn|bzr|file):\/\//i.test(line) || /\s@\s/.test(line)
+      || /^[./~]/.test(line) || line.includes('\\')) {
+      errors.push(`安全のため使えない指定です: ${line}`
+        + '（URL/VCS/ローカルパス指定は不可。PyPIのパッケージ名とバージョンだけ使えます）');
+      continue;
+    }
+    const match = line.match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]+\])?\s*(.*)$/);
+    if (!match) {
+      errors.push(`requirements.txt の形式が正しくありません: ${line}`);
+      continue;
+    }
+    packages.push({ name: match[1], spec: (match[3] || '').trim() || '(指定なし)' });
+  }
+  if (packages.length > MAX_DEPS_PACKAGES) {
+    errors.push(`requirements.txt のパッケージが多すぎます（上限${MAX_DEPS_PACKAGES}件）`);
+  }
+  const resolved = resolveRuntime('python', script.pythonVersion || 'auto');
+  const warnings = [];
+  const pyproject = readTextIfExists(path.join(rootDir, 'pyproject.toml'));
+  const requiresPython = pyproject
+    ? (pyproject.match(/requires-python\s*=\s*["']([^"']+)["']/) || [])[1] : null;
+  if (requiresPython && resolved.runtime
+    && !satisfiesVersion(resolved.runtime.version, requiresPython)) {
+    warnings.push(`pyproject.toml の requires-python（${requiresPython}）を、選択中の`
+      + `${resolved.runtime.label} が満たしていません。動かない場合はPythonバージョンを変えてください`);
+  }
+  const hash = sha256(JSON.stringify({
+    req: raw.replace(/\r\n/g, '\n').trim(),
+    python: resolved.runtime ? resolved.runtime.version : (script.pythonVersion || 'auto'),
+  }));
+  const venvPython = path.join(rootDir, '.venv', 'bin', 'python');
+  const state = (script.depsState && script.depsState.pip) || {};
+  const installed = packages.length === 0
+    || (state.hash === hash && fs.existsSync(venvPython));
+  return {
+    present: true,
+    manifest: 'requirements.txt',
+    packages,
+    count: packages.length,
+    hash,
+    installed,
+    needsInstall: packages.length > 0 && !installed,
+    error: errors.length ? errors.join(' / ') : null,
+    warnings,
+    tool: packages.length ? pythonToolFor(resolved.runtime) : null,
+    runtimeLabel: resolved.runtime ? resolved.runtime.label : null,
+    runtimeError: resolved.error || null,
+    installedAt: state.installedAt || null,
+  };
+}
+
+/** 依存パッケージの状態（画面表示・起動前チェック用） */
+function depsInfo(script) {
+  const empty = {
+    present: false, needsInstall: false, error: null, warnings: [],
+    npm: null, pip: null, installing: null,
+    autoInstall: script.autoInstall !== false,
+    lastInstall: script.lastInstall || null,
+    installLogs: script.lastInstallLogs || [],
+  };
+  if (!script || script.type !== 'zip') return empty;
+  const rootDir = projectRootPath(script);
+  const npm = parseNpmDeps(rootDir, script);
+  const pip = parsePipDeps(rootDir, script);
+  const parts = [npm, pip].filter(Boolean);
+  const entry = installs.get(script.id);
+  return {
+    present: parts.some((p) => p.count > 0),
+    needsInstall: parts.some((p) => p.needsInstall && !p.error),
+    error: parts.map((p) => p.error).filter(Boolean).join(' / ') || null,
+    warnings: parts.flatMap((p) => p.warnings || []),
+    npm,
+    pip,
+    installing: entry ? {
+      startedAt: new Date(entry.startedAt).toISOString(),
+      autoStart: Boolean(entry.autoStart),
+      cancelling: Boolean(entry.cancelling),
+    } : null,
+    autoInstall: script.autoInstall !== false,
+    lastInstall: script.lastInstall || null,
+    installLogs: entry ? entry.logs.slice(-MAX_LOG_LINES) : (script.lastInstallLogs || []),
+  };
+}
+
+function directorySize(dir, cap) {
+  let total = 0;
+  const stack = [dir];
+  while (stack.length) {
+    const current = stack.pop();
+    let entries = [];
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile()) {
+        try { total += fs.statSync(full).size; } catch { /* 無視 */ }
+        if (total > cap) return total;
+      }
+    }
+  }
+  return total;
+}
+
+function installEnv(script, extraPathDir) {
+  const work = workPath(script.id);
+  fs.mkdirSync(path.join(work, 'tmp'), { recursive: true });
+  const pathDirs = [extraPathDir, '/usr/local/bin', '/usr/bin', '/bin']
+    .filter(Boolean);
+  const env = {
+    PATH: [...new Set(pathDirs)].join(path.delimiter),
+    HOME: work,
+    TMPDIR: path.join(work, 'tmp'),
+    LANG: 'C.UTF-8',
+    TZ: process.env.TZ || 'Asia/Tokyo',
+    CI: 'true',
+  };
+  // プロキシ経由でしか外に出られない環境でもレジストリへ届くよう、
+  // インストール用ツール（npm/pip）にだけプロキシ・CA設定を引き継ぐ。
+  // アップロードコード本体には渡さない。秘密情報（トークン等）は含めない
+  for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'no_proxy',
+    'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE']) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
+/** インストールの1ステップを実行し、ログへ流す。失敗時は {error} */
+function runInstallStep(script, entry, label, command, args, cwd, env) {
+  return new Promise((resolve) => {
+    pushLog(entry, `[install] ${label}`);
+    let child;
+    try {
+      child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      resolve({ error: `${label} を開始できませんでした: ${err.message}` });
+      return;
+    }
+    entry.child = child;
+    const timer = setTimeout(() => {
+      entry.timedOut = true;
+      pushLog(entry, `[install] 時間上限（${Math.round(INSTALL_TIMEOUT_MS / 60000)}分）に達したため中止します`);
+      try { child.kill('SIGTERM'); } catch { /* 終了済み */ }
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* 終了済み */ } }, 5000).unref();
+    }, Math.max(1000, entry.deadlineAt - Date.now()));
+    timer.unref();
+    const onData = (chunk) => {
+      entry.outputBytes += chunk.length;
+      pushLog(entry, chunk.toString('utf8'));
+      if (entry.outputBytes > MAX_INSTALL_OUTPUT_BYTES && !entry.cancelling) {
+        entry.cancelling = true;
+        pushLog(entry, '[install] ログ出力が多すぎるため中止します');
+        try { child.kill('SIGTERM'); } catch { /* 終了済み */ }
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      entry.child = null;
+      resolve({ error: `${label} に失敗しました: ${err.message}` });
+    });
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer);
+      entry.child = null;
+      if (entry.cancelling) {
+        resolve({ error: entry.timedOut
+          ? `インストールが時間上限（${Math.round(INSTALL_TIMEOUT_MS / 60000)}分）を超えたため中止しました。`
+            + 'パッケージを減らすか、環境変数 SCRIPT_INSTALL_TIMEOUT_MINUTES を大きくしてください'
+          : 'インストールを中止しました' });
+      } else if (code === 0) {
+        resolve({});
+      } else {
+        resolve({
+          error: `${label} に失敗しました（終了コード ${code}${signal ? ` / ${signal}` : ''}）。`
+            + '上のログを確認してください（パッケージ名・バージョン・ネットワーク接続など）',
+        });
+      }
+    });
+  });
+}
+
+async function performInstall(script, entry, snapshot) {
+  const rootDir = projectRootPath(script);
+  const work = workPath(script.id);
+  fs.mkdirSync(work, { recursive: true });
+  let failure = null;
+  try {
+    for (const warning of snapshot.warnings || []) {
+      pushLog(entry, `[install] ⚠️ ${warning}`);
+    }
+    // --- npm ---
+    if (!failure && snapshot.npm && snapshot.npm.needsInstall) {
+      const resolved = resolveRuntime('node', script.nodeVersion || 'auto');
+      const tool = snapshot.npm.tool;
+      pushLog(entry, `[install] 📦 npm: ${snapshot.npm.packages.map((p) => `${p.name}@${p.spec}`).join(', ')}`);
+      pushLog(entry, `[install] 前提ツール: ${resolved.runtime.label} / ${tool.label}`
+        + '（--ignore-scripts: インストール時のスクリプトは実行しません）');
+      const result = await runInstallStep(
+        script, entry, 'npm install を実行中…',
+        tool.command,
+        [...tool.prefixArgs, 'install', '--ignore-scripts', '--no-audit',
+          '--no-fund', '--omit=dev', '--loglevel=warn', '--no-progress'],
+        rootDir,
+        {
+          ...installEnv(script, path.dirname(resolved.runtime.bin)),
+          npm_config_cache: path.join(work, '.npm-cache'),
+          npm_config_ignore_scripts: 'true',
+          npm_config_audit: 'false',
+          npm_config_fund: 'false',
+        },
+      );
+      if (result.error) failure = result.error;
+      else {
+        const size = directorySize(path.join(rootDir, 'node_modules'), DEPS_MAX_BYTES);
+        if (size > DEPS_MAX_BYTES) {
+          try { fs.rmSync(path.join(rootDir, 'node_modules'), { recursive: true, force: true }); } catch { /* 無視 */ }
+          failure = `インストール後のサイズが上限（${Math.round(DEPS_MAX_BYTES / 1024 / 1024)}MB）を超えたため削除しました。`
+            + 'パッケージを減らすか、環境変数 SCRIPT_DEPS_MAX_MB を大きくしてください';
+        } else {
+          script.depsState = {
+            ...(script.depsState || {}),
+            npm: { hash: snapshot.npm.hash, installedAt: new Date().toISOString() },
+          };
+          pushLog(entry, `[install] ✅ npmインストール完了（node_modules 約${Math.max(1, Math.round(size / 1024 / 1024))}MB）`);
+        }
+      }
+    }
+    // --- pip ---
+    if (!failure && snapshot.pip && snapshot.pip.needsInstall) {
+      const resolved = resolveRuntime('python', script.pythonVersion || 'auto');
+      const venvDir = path.join(rootDir, '.venv');
+      const venvPython = path.join(venvDir, 'bin', 'python');
+      pushLog(entry, `[install] 🐍 pip: ${snapshot.pip.packages.map((p) => `${p.name}${p.spec === '(指定なし)' ? '' : p.spec}`).join(', ')}`);
+      pushLog(entry, `[install] 前提ツール: ${resolved.runtime.label} / ${snapshot.pip.tool.label}`
+        + '（.venv内のみ・--only-binary: ソースビルドはしません）');
+      let result = await runInstallStep(
+        script, entry, 'Python仮想環境（.venv）を作成中…',
+        findInPath(resolved.runtime.bin),
+        ['-m', 'venv', '--clear', venvDir],
+        rootDir,
+        { ...installEnv(script, path.dirname(resolved.runtime.bin)), PYTHONNOUSERSITE: '1' },
+      );
+      if (!result.error) {
+        result = await runInstallStep(
+          script, entry, 'pip install を実行中…',
+          venvPython,
+          ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-cache-dir',
+            '--no-input', '--only-binary=:all:', '-r', path.join(rootDir, 'requirements.txt')],
+          rootDir,
+          {
+            ...installEnv(script, path.join(venvDir, 'bin')),
+            PYTHONNOUSERSITE: '1',
+            PIP_DISABLE_PIP_VERSION_CHECK: '1',
+          },
+        );
+      }
+      if (result.error) {
+        failure = result.error
+          + '（ソース配布のみのパッケージは安全のためインストールできません。'
+          + 'wheelがあるバージョンを指定してください）';
+      } else {
+        const size = directorySize(venvDir, DEPS_MAX_BYTES);
+        if (size > DEPS_MAX_BYTES) {
+          try { fs.rmSync(venvDir, { recursive: true, force: true }); } catch { /* 無視 */ }
+          failure = `インストール後のサイズが上限（${Math.round(DEPS_MAX_BYTES / 1024 / 1024)}MB）を超えたため削除しました。`
+            + 'パッケージを減らすか、環境変数 SCRIPT_DEPS_MAX_MB を大きくしてください';
+        } else {
+          script.depsState = {
+            ...(script.depsState || {}),
+            pip: { hash: snapshot.pip.hash, installedAt: new Date().toISOString() },
+          };
+          pushLog(entry, `[install] ✅ pipインストール完了（.venv 約${Math.max(1, Math.round(size / 1024 / 1024))}MB）`);
+        }
+      }
+    }
+  } catch (err) {
+    failure = `インストール中にエラーが発生しました: ${err.message}`;
+  }
+
+  const autoStart = entry.autoStart && !failure;
+  pushLog(entry, failure
+    ? `[install] ❌ ${failure}`
+    : '[install] ✅ 依存パッケージのインストールが完了しました'
+      + (autoStart ? '。続けて起動します' : '。「起動」を押してください'));
+  script.lastInstall = {
+    status: failure ? 'error' : 'ok',
+    at: new Date().toISOString(),
+    message: failure || 'インストール完了',
+  };
+  script.lastInstallLogs = entry.logs.slice(-MAX_LOG_LINES);
+  installs.delete(script.id);
+  try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+  console.log(`依存インストール${failure ? '失敗' : '完了'}: ${script.name} (${script.id})`);
+  if (autoStart) {
+    const started = await runScript(script.id);
+    if (!started.ok) {
+      script.lastInstall = {
+        status: 'error',
+        at: new Date().toISOString(),
+        message: `インストールは完了しましたが起動できませんでした: ${started.error}`,
+      };
+      script.lastInstallLogs = [...entry.logs, `[install] ❌ ${script.lastInstall.message}`]
+        .slice(-MAX_LOG_LINES);
+      try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+    }
+  }
+}
+
+/**
+ * 依存パッケージのインストールを開始する（バックグラウンド実行）。
+ * options.autoStart=true なら完了後に自動で起動する。
+ */
+function installScript(id, options) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  const opts = options && typeof options === 'object' ? options : {};
+  const existing = installs.get(script.id);
+  if (existing) {
+    if (opts.autoStart) existing.autoStart = true;
+    return {
+      ok: true,
+      message: `「${script.name}」は依存パッケージをインストール中です`
+        + (existing.autoStart ? '（完了後に自動で起動します）' : ''),
+      script: publicScript(script),
+    };
+  }
+  if (running.has(script.id)) {
+    return { ok: false, error: '起動中はインストールできません。先に停止してください' };
+  }
+  if (script.type !== 'zip') {
+    return {
+      ok: false,
+      error: '依存パッケージのインストールはZipプロジェクトのみです。'
+        + 'package.json（dependencies）または requirements.txt を入れたZipをアップロードしてください'
+        + '（単体JSは discord.js 等のBot同梱ライブラリが使えます）',
+    };
+  }
+  const snapshot = depsInfo(script);
+  if (snapshot.error) return { ok: false, error: snapshot.error };
+  if (!snapshot.present) {
+    return {
+      ok: false,
+      error: '依存パッケージが見つかりません。Zipのルートに package.json（dependencies）'
+        + 'または requirements.txt を入れてください',
+    };
+  }
+  if (!snapshot.needsInstall && !opts.force) {
+    if (opts.autoStart) {
+      // インストール済みならそのまま起動へ（呼び出し側がawaitする）
+      return runScript(script.id);
+    }
+    return {
+      ok: true,
+      message: `「${script.name}」の依存パッケージはインストール済みです`,
+      script: publicScript(script),
+    };
+  }
+  // 前提ツール不足は開始前に分かりやすく止める
+  for (const part of [snapshot.npm, snapshot.pip]) {
+    if (part && part.needsInstall) {
+      if (part.runtimeError) return { ok: false, error: part.runtimeError };
+      if (part.tool && !part.tool.available) return { ok: false, error: part.tool.message };
+    }
+  }
+  if (installs.size >= MAX_INSTALLS) {
+    return {
+      ok: false,
+      error: `同時にインストールできるのは${MAX_INSTALLS}件までです。終わってからもう一度押してください`,
+    };
+  }
+  const entry = {
+    child: null,
+    startedAt: Date.now(),
+    deadlineAt: Date.now() + INSTALL_TIMEOUT_MS,
+    logs: [], logChars: 0, outputBytes: 0, lastLogAt: null,
+    autoStart: Boolean(opts.autoStart),
+    cancelling: false, timedOut: false,
+  };
+  installs.set(script.id, entry);
+  script.lastInstall = { status: 'installing', at: new Date().toISOString(), message: 'インストール中…' };
+  try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
+  pushLog(entry, `[install] 「${script.name}」の依存パッケージをインストールします`
+    + `（上限${Math.round(INSTALL_TIMEOUT_MS / 60000)}分・${Math.round(DEPS_MAX_BYTES / 1024 / 1024)}MB）`);
+  entry.promise = performInstall(script, entry, snapshot)
+    .catch((err) => console.error('依存インストールエラー:', err));
+  return {
+    ok: true,
+    message: `「${script.name}」の依存パッケージをインストール中です`
+      + (entry.autoStart ? '。完了したら自動で起動します' : '。ログで進み具合を見られます'),
+    script: publicScript(script),
+  };
+}
+
+function cancelInstall(id) {
+  const script = findScript(id);
+  if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  const entry = installs.get(script.id);
+  if (!entry) return { ok: false, error: 'インストール中ではありません' };
+  entry.cancelling = true;
+  entry.autoStart = false;
+  pushLog(entry, '[install] 中止します…');
+  if (entry.child) {
+    try { entry.child.kill('SIGTERM'); } catch { /* 終了済み */ }
+    setTimeout(() => { try { entry.child && entry.child.kill('SIGKILL'); } catch { /* 終了済み */ } }, 5000).unref();
+  }
+  return { ok: true, message: `「${script.name}」のインストールを中止しています`, script: publicScript(script) };
+}
+
 function publicScript(script) {
   const run = running.get(script.id);
   const kind = scriptKind(script);
@@ -886,6 +1564,9 @@ function publicScript(script) {
         : `⚠️ 選択したバージョン（${selection}）は未インストール`,
     runtimeAvailable: !runtimeKind || Boolean(resolved.runtime),
     autoRestart: Boolean(script.autoRestart),
+    autoInstall: script.autoInstall !== false,
+    // 依存パッケージ（package.json / requirements.txt）の状態と前提ツール
+    deps: depsInfo(script),
     restartCount: run ? (run.restartCount || 0) : 0,
     restarting: Boolean(run && run.restartTimer),
     typeLabel: script.type === 'zip'
@@ -953,6 +1634,9 @@ function listScripts() {
       nodeVersion: process.versions.node,
       pythonAvailable: py.available,
       pythonVersion: py.version,
+      installTimeoutMinutes: Math.round(INSTALL_TIMEOUT_MS / 60000),
+      depsMaxMb: Math.round(DEPS_MAX_BYTES / 1024 / 1024),
+      maxInstalls: MAX_INSTALLS,
     },
   };
 }
@@ -1138,6 +1822,10 @@ function uploadScript(name, content, contentBase64, options) {
     nodeVersion,
     pythonVersion,
     autoRestart: kind === 'bot' && Boolean(opts.autoRestart),
+    autoInstall: opts.autoInstall !== false,
+    depsState: {},
+    lastInstall: null,
+    lastInstallLogs: [],
     size: prepared.size,
     root: prepared.root,
     entry: prepared.entry,
@@ -1172,6 +1860,9 @@ function uploadScript(name, content, contentBase64, options) {
 function replaceScript(id, name, content, contentBase64) {
   const script = findScript(id);
   if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  if (installs.has(script.id)) {
+    return { ok: false, error: '依存パッケージをインストール中です。終わるか中止してから置き換えてください' };
+  }
   const { fileName, info, error: nameError } = validateUploadName(name);
   if (nameError) return { ok: false, error: nameError };
   const kind = scriptKind(script);
@@ -1242,7 +1933,7 @@ function listEditableFiles(script) {
       if (files.length >= MAX_ZIP_FILES) return;
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (entry.name !== 'node_modules') walk(path.join(dir, entry.name), relPath);
+        if (!['node_modules', '.venv'].includes(entry.name)) walk(path.join(dir, entry.name), relPath);
       } else if (entry.isFile() && EDITABLE_EXTS.has(path.extname(entry.name).toLowerCase())) {
         let size = 0;
         try { size = fs.statSync(path.join(dir, entry.name)).size; } catch { /* 無視 */ }
@@ -1261,7 +1952,8 @@ function resolveEditablePath(script, filePath) {
     return { absPath: scriptPath(script), relPath: script.name, ext: script.ext };
   }
   const relPath = String(filePath || script.entry || '').replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!relPath || relPath.split('/').some((seg) => seg === '..' || seg === '')) {
+  if (!relPath || relPath.split('/').some((seg) => seg === '..' || seg === ''
+    || seg === 'node_modules' || seg === '.venv')) {
     return { error: 'ファイルパスが正しくありません' };
   }
   const ext = path.posix.extname(relPath).toLowerCase();
@@ -1315,6 +2007,9 @@ function getScriptCode(id, filePath) {
 function updateScriptCode(id, filePath, content) {
   const script = findScript(id);
   if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
+  if (installs.has(script.id)) {
+    return { ok: false, error: '依存パッケージをインストール中です。終わるか中止してから編集してください' };
+  }
   const target = resolveEditablePath(script, filePath);
   if (target.error) return { ok: false, error: target.error };
   const info = typeOfName(target.relPath);
@@ -1356,6 +2051,8 @@ function updateScriptCode(id, filePath, content) {
   }
   script.size = Math.max(0, (script.size || 0) + bytes - oldSize);
   script.updatedAt = new Date().toISOString();
+  const manifestChanged = ['package.json', 'requirements.txt']
+    .includes(path.posix.basename(target.relPath));
   const run = running.get(script.id);
   let note = '';
   if (run && !run.static) {
@@ -1370,7 +2067,11 @@ function updateScriptCode(id, filePath, content) {
   console.log(`スクリプト編集: ${script.name} (${script.id}) ${target.relPath}`);
   return {
     ok: true,
-    message: `「${target.relPath}」を保存しました${note ? `。${note}` : ''}`,
+    message: `「${target.relPath}」を保存しました${note ? `。${note}` : ''}`
+      + (manifestChanged && depsInfo(script).needsInstall
+        ? '。依存パッケージが変わったため「📦 インストール」が必要です'
+          + (script.autoInstall !== false ? '（自動インストールONなら次回起動前に自動で入ります）' : '')
+        : ''),
     code: { id: script.id, name: script.name, path: target.relPath, content: body },
     script: publicScript(script),
   };
@@ -1591,7 +2292,11 @@ async function spawnInto(script, entry) {
     const resolved = resolveRuntime('python', script.pythonVersion || 'auto');
     if (!resolved.runtime) return { error: resolved.error };
     const py = resolved.runtime;
-    command = py.bin;
+    // requirements.txt をインストール済みなら .venv のPythonで起動する
+    const venvPython = isZip ? path.join(rootDir, '.venv', 'bin', 'python') : null;
+    const useVenv = Boolean(venvPython && fs.existsSync(venvPython)
+      && script.depsState && script.depsState.pip);
+    command = useVenv ? venvPython : py.bin;
     // リソース上限をかけてから本来のファイルを実行するラッパー。
     // sys.argv[1] にポートを渡す（sys.argv[0] はファイル名）。
     const wrapper = [
@@ -1612,7 +2317,7 @@ async function spawnInto(script, entry) {
       PYTHONDONTWRITEBYTECODE: '1',
       PYTHONNOUSERSITE: '1',
     };
-    note = `${py.label}・メモリ上限${PYTHON_MEMORY_MB}MB`;
+    note = `${py.label}${useVenv ? '・.venv（pipインストール済み）' : ''}・メモリ上限${PYTHON_MEMORY_MB}MB`;
   } else {
     const resolved = resolveRuntime('node', script.nodeVersion || 'auto');
     if (!resolved.runtime) return { error: resolved.error };
@@ -1754,6 +2459,30 @@ async function runScript(id) {
   if (kind === 'bot' && (effectiveType === 'html' || effectiveType === 'static')) {
     return { ok: false, error: 'HTML・静的ファイルはWebサイト用のみです。用途をWebサイト用に変えてください' };
   }
+  // 依存パッケージ: 未インストールなら、自動インストールONのときは
+  // 先にインストールして完了後に起動する。OFFなら案内して止める
+  const deps = depsInfo(script);
+  if (deps.error) return { ok: false, error: deps.error };
+  if (deps.installing) {
+    const entry0 = installs.get(script.id);
+    if (entry0) entry0.autoStart = true;
+    return {
+      ok: true,
+      message: `「${script.name}」は依存パッケージをインストール中です。完了したら自動で起動します`,
+      script: publicScript(script),
+    };
+  }
+  if (deps.needsInstall) {
+    if (script.autoInstall !== false) {
+      return installScript(script.id, { autoStart: true });
+    }
+    return {
+      ok: false,
+      error: '依存パッケージが未インストールです。先に「📦 インストール」を押してください'
+        + '（自動インストールをONにすると起動前に自動で入ります）',
+      script: publicScript(script),
+    };
+  }
 
   const entry = {
     child: null, port: null, static: false, kind,
@@ -1789,7 +2518,10 @@ function stopScript(id) {
   const script = findScript(id);
   if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
   const entry = running.get(script.id);
-  if (!entry) return { ok: false, error: '起動していません' };
+  if (!entry) {
+    if (installs.has(script.id)) return cancelInstall(script.id);
+    return { ok: false, error: '起動していません' };
+  }
   entry.stopReason = 'オーナーが停止しました';
   pushLog(entry, '[runner] 停止します…');
   clearTimeout(entry.restartTimer);
@@ -1833,6 +2565,7 @@ function configureScript(id, options) {
   script.nodeVersion = nodeVersion;
   script.pythonVersion = pythonVersion;
   if (opts.autoRestart !== undefined) script.autoRestart = Boolean(opts.autoRestart);
+  if (opts.autoInstall !== undefined) script.autoInstall = Boolean(opts.autoInstall);
   if (nextKind !== 'bot') {
     script.autoRestart = false;
   } else {
@@ -1843,7 +2576,8 @@ function configureScript(id, options) {
   return {
     ok: true,
     message: `「${script.name}」の設定を保存しました（${pub.kindLabel}・${pub.runtimeLabel}`
-      + `${script.autoRestart ? '・自動再起動ON' : ''}）`
+      + `${script.autoRestart ? '・自動再起動ON' : ''}`
+      + `${script.autoInstall !== false ? '・自動インストールON' : '・自動インストールOFF'}）`
       + (running.has(script.id) ? '。次回起動から反映されます' : ''),
     script: pub,
   };
@@ -1887,12 +2621,16 @@ function deleteScript(id) {
   if (running.has(script.id)) {
     return { ok: false, error: '起動中です。先に停止してください' };
   }
+  if (installs.has(script.id)) {
+    return { ok: false, error: '依存パッケージをインストール中です。終わるか中止してから削除してください' };
+  }
   scripts = scripts.filter((s) => s.id !== script.id);
   if (script.type === 'zip') {
     try { fs.rmSync(projectPath(script.id), { recursive: true, force: true }); } catch { /* 無視 */ }
   } else {
     try { fs.unlinkSync(scriptPath(script)); } catch { /* なければ無視 */ }
   }
+  try { fs.rmSync(workPath(script.id), { recursive: true, force: true }); } catch { /* 無視 */ }
   try { saveMeta(scripts); } catch { /* 保存失敗は無視 */ }
   return { ok: true, message: `「${script.name}」を削除しました` };
 }
@@ -2146,6 +2884,9 @@ module.exports = {
   updateScriptCode,
   pingScript,
   restartScript,
+  installScript,
+  cancelInstall,
+  depsInfo,
   runScript,
   stopScript,
   configureScript,

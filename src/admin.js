@@ -26,7 +26,9 @@
  *                              Discord公式OAuthでオーナーID一致時のみ利用可）
  * - GET  /api/admin/scripts  : アップロード済みファイル一覧・ログ（オーナー専用）
  * - POST /api/admin/scripts/upload|run|stop|delete|publish|configure
- *       |ping|replace|code|update-code|restart
+ *       |ping|replace|code|update-code|restart|install|install-cancel
+ *                              （installはZip内package.json/requirements.txtの
+ *                              依存パッケージをプロジェクトフォルダ内へ入れる）
  *                            : JS/Python/HTMLファイルの追加・起動・停止・削除・公開切替
  *                              （オーナー専用。src/scripts.js の安全対策付き。
  *                              公開は既定OFFで、明示的にONにした場合だけ公開URLで見られる）
@@ -1040,6 +1042,8 @@ async function handleScriptAction(req, res, action) {
   else if (action === 'code') result = scriptsRunner.getScriptCode(parsed.id, parsed.path);
   else if (action === 'update-code') result = scriptsRunner.updateScriptCode(parsed.id, parsed.path, parsed.content);
   else if (action === 'restart') result = await scriptsRunner.restartScript(parsed.id);
+  else if (action === 'install') result = await scriptsRunner.installScript(parsed.id, { autoStart: Boolean(parsed.autoStart), force: Boolean(parsed.force) });
+  else if (action === 'install-cancel') result = scriptsRunner.cancelInstall(parsed.id);
   else return sendAdminJson(res, 404, { ok: false, error: 'not found' });
 
   if (!result.ok) return sendAdminJson(res, 400, result);
@@ -2144,7 +2148,7 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       handleScriptsList(req, res);
       return true;
     }
-    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|run|stop|delete|publish|configure|ping|replace|code|update-code|restart)$/);
+    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|run|stop|delete|publish|configure|ping|replace|code|update-code|restart|install|install-cancel)$/);
     if (scriptAction && req.method === 'POST') {
       await handleScriptAction(req, res, scriptAction[1]);
       return true;

@@ -130,6 +130,8 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <select id="pythonSelect"><option value="auto">自動（最新のPython）</option></select>
       <p class="muted" id="runtimeNote">ランタイム一覧を読み込み中…（未インストールのバージョンは選んでも起動時にエラー表示になります）</p>
       <label class="check"><input type="checkbox" id="autoRestart"> 🤖 Bot用: クラッシュしたら自動再起動する（手動停止時は再起動しません）</label>
+      <label class="check"><input type="checkbox" id="autoInstall" checked> 📦 依存パッケージを起動前に自動インストールする（Zip内の package.json / requirements.txt）</label>
+      <p class="muted">インストールと前提ツール: Botを動かすときは、Zipのルートに <strong>package.json</strong>（dependenciesに discord.js 等）または <strong>requirements.txt</strong>（discord.py 等）を入れてアップロードしてください。一覧に依存パッケージと前提ツール（選択したNode/Python・npm・pip/venv）が表示され、「📦 インストール」ボタン、または自動インストールONなら起動前に自動で入れてから起動します。インストール先はそのプロジェクトフォルダ内（node_modules / .venv）だけです。安全のため npm はライフサイクルスクリプト無効（--ignore-scripts、devDependenciesは入りません）、pip はwheelのみ（--only-binary、ソースビルドが必要なものは入りません）。file:/git:/URL指定は使えません。Node/Pythonバージョンは上の選択欄で合わせてください（engines / requires-python を満たさない場合は警告が出ます）。</p>
       <label for="file">コードファイル（単体コード256KB・静的ファイル1MB・Zip 2MBまで）</label>
       <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="ファイルをドラッグ＆ドロップ、またはクリックして選択">
         <div class="big">🪽</div>
@@ -146,7 +148,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <p class="muted">またはコードを貼り付け:</p>
       <label for="pasteName">ファイル名</label>
       <input type="text" id="pasteName" placeholder="例: my-bot.js / app.ts / main.py / page.html / data.json" autocomplete="off">
-      <label for="pasteCode">コード（JS/TSはrequire('discord.js')等のライブラリ可。Pythonは標準ライブラリのみ。Zipはファイル選択から）</label>
+      <label for="pasteCode">コード（JS/TSはrequire('discord.js')等のBot同梱ライブラリ可。依存パッケージが要るBotはpackage.json/requirements.txt入りZipで。Zipはファイル選択から）</label>
       <textarea id="pasteCode" placeholder="console.log('hello');"></textarea>
       <p><button id="upload">アップロード</button></p>
       <p id="msg2"></p>
@@ -189,6 +191,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
   var replaceTargetId = null;
   var editorId = null;
   var editorDirty = false;
+  var logMode = 'run'; // 'run' | 'install'
 
   function show(el, text, ok) {
     el.textContent = text || '';
@@ -363,6 +366,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       nodeVersion: document.getElementById('nodeSelect').value,
       pythonVersion: document.getElementById('pythonSelect').value,
       autoRestart: document.getElementById('autoRestart').checked,
+      autoInstall: document.getElementById('autoInstall').checked,
     };
   }
 
@@ -386,6 +390,8 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       + Math.round((limits.botMaxRuntimeMinutes || 1440) / 60) + '時間'
       + ' ／ メモリ上限' + limits.memoryMb + 'MB'
       + (limits.permissionModel ? ' ／ 権限モデル有効' : ' ／ ⚠️このNodeでは権限モデルが使えません')
+      + ' ／ 依存インストール上限 ' + (limits.installTimeoutMinutes || 5) + '分・'
+      + (limits.depsMaxMb || 200) + 'MB'
       + (limits.pythonAvailable
         ? ' ／ Python ' + limits.pythonVersion + ' 利用可'
         : ' ／ ⚠️この環境ではPython（python3）が見つかりません');
@@ -409,6 +415,45 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       }
       if (s.uptimeMs != null) parts.push('稼働 ' + fmtDuration(s.uptimeMs));
       return '<div class="type">' + esc(parts.filter(Boolean).join(' ／ ')) + '</div>';
+    }
+    function depsHtml(s) {
+      var d = s.deps;
+      if (!d || (!d.present && !d.error)) return '';
+      var html = '<div class="type" style="margin-top:6px">';
+      if (d.installing) {
+        html += '<span class="badge" style="background:#b58900">📦 インストール中…</span> ';
+      } else if (d.error) {
+        html += '<span class="badge" style="background:#da373c">📦 依存エラー</span> ';
+      } else if (d.needsInstall) {
+        html += '<span class="badge" style="background:#b25e09">📦 要インストール</span> ';
+      } else if (d.present) {
+        html += '<span class="badge on">📦 インストール済み</span> ';
+      }
+      html += d.autoInstall ? '自動インストールON' : '自動インストールOFF';
+      html += '</div>';
+      [['npm', '📦 npm（package.json）'], ['pip', '🐍 pip（requirements.txt）']].forEach(function (pair) {
+        var part = d[pair[0]];
+        if (!part || !part.count) return;
+        var pkgs = (part.packages || []).map(function (pkg) {
+          return pkg.name + (pair[0] === 'npm' ? '@' + pkg.spec : (pkg.spec === '(指定なし)' ? '' : pkg.spec));
+        }).join(', ');
+        html += '<div class="type">' + esc(pair[1] + ': ' + pkgs) + '</div>';
+        html += '<div class="type">前提ツール: ' + esc(part.runtimeLabel || '⚠️ランタイム未インストール')
+          + (part.tool ? ' / ' + esc(part.tool.label) : '')
+          + (part.installed ? ' ／ インストール済み' : ' ／ 未インストール') + '</div>';
+        if (part.runtimeError) html += '<div class="type err">⚠️ ' + esc(part.runtimeError) + '</div>';
+        if (part.tool && !part.tool.available && part.tool.message) {
+          html += '<div class="type err">⚠️ ' + esc(part.tool.message) + '</div>';
+        }
+        (part.warnings || []).forEach(function (w) {
+          html += '<div class="type">⚠️ ' + esc(w) + '</div>';
+        });
+      });
+      if (d.error) html += '<div class="type err">⚠️ ' + esc(d.error) + '</div>';
+      if (d.lastInstall && d.lastInstall.message && !d.installing) {
+        html += '<div class="type">前回インストール: ' + esc(d.lastInstall.message) + '</div>';
+      }
+      return html;
     }
     function entryHtml(s) {
       var badge = s.restarting
@@ -446,7 +491,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       return '<div class="entry"><div class="meta"><strong>' + esc(s.name) + '</strong> ' + badge
         + ' <span class="badge">' + esc(typeLabel) + '</span>' + publicBadge + runtimeBadge
         + (s.needsRestart ? ' <span class="badge" style="background:#b58900">更新済み・再起動で反映</span>' : '')
-        + '<div class="type">' + esc(sub) + '</div>' + pingHtml(s) + urls + '</div>'
+        + '<div class="type">' + esc(sub) + '</div>' + pingHtml(s) + depsHtml(s) + urls + '</div>'
         + (s.running
           ? '<button class="danger" data-stop="' + esc(s.id) + '">停止</button>'
           : '<button class="start" data-run="' + esc(s.id) + '">起動</button>')
@@ -461,6 +506,16 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         + '<button class="sub" data-log="' + esc(s.id) + '">ログ</button>'
         + (s.running ? '<button class="sub" data-ping="' + esc(s.id) + '">🏓 ピング</button>' : '')
         + (s.running ? '<button class="sub" data-restart="' + esc(s.id) + '">再起動</button>' : '')
+        + (s.deps && s.deps.present && !s.running && !s.deps.installing
+          ? '<button class="sub" data-install="' + esc(s.id) + '">'
+            + (s.deps.needsInstall ? '📦 インストール' : '📦 再インストール') + '</button>'
+            + (s.deps.needsInstall
+              ? '<button class="start" data-install-start="' + esc(s.id) + '">📦 インストールして起動</button>' : '')
+          : '')
+        + (s.deps && s.deps.installing
+          ? '<button class="danger" data-install-cancel="' + esc(s.id) + '">インストール中止</button>' : '')
+        + (s.deps && s.deps.present
+          ? '<button class="sub" data-install-log="' + esc(s.id) + '">📦 インストールログ</button>' : '')
         + '<button class="sub" data-edit="' + esc(s.id) + '">✏️ コード編集</button>'
         + '<button class="sub" data-replace="' + esc(s.id) + '">📁 ファイル置換</button>'
         + '<div class="type" style="flex-basis:100%">設定: '
@@ -477,7 +532,11 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           : '')
         + (isBot
           ? '<label style="display:inline;font-size:13px"><input type="checkbox" data-cfg-restart="' + esc(s.id) + '"'
-            + (s.autoRestart ? ' checked' : '') + '> 自動再起動</label>'
+            + (s.autoRestart ? ' checked' : '') + '> 自動再起動</label> '
+          : '')
+        + (s.deps && s.deps.present
+          ? '<label style="display:inline;font-size:13px"><input type="checkbox" data-cfg-autoinstall="' + esc(s.id) + '"'
+            + (s.autoInstall ? ' checked' : '') + '> 起動前に自動インストール</label>'
           : '')
         + '</div>'
         + (s.running ? '' : '<button class="danger" data-del="' + esc(s.id) + '">削除</button>')
@@ -540,8 +599,35 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         scriptAction('configure', box.getAttribute('data-cfg-restart'), { options: { autoRestart: box.checked } });
       };
     });
+    list.querySelectorAll('[data-cfg-autoinstall]').forEach(function (box) {
+      box.onchange = function () {
+        scriptAction('configure', box.getAttribute('data-cfg-autoinstall'), { options: { autoInstall: box.checked } });
+      };
+    });
+    list.querySelectorAll('[data-install]').forEach(function (btn) {
+      btn.onclick = function () {
+        btn.disabled = true; btn.textContent = '📦 インストール中…';
+        selectedId = btn.getAttribute('data-install'); logMode = 'install';
+        scriptAction('install', selectedId, {});
+      };
+    });
+    list.querySelectorAll('[data-install-start]').forEach(function (btn) {
+      btn.onclick = function () {
+        btn.disabled = true; btn.textContent = '📦 インストール中…';
+        selectedId = btn.getAttribute('data-install-start'); logMode = 'install';
+        scriptAction('install', selectedId, { autoStart: true });
+      };
+    });
+    list.querySelectorAll('[data-install-cancel]').forEach(function (btn) {
+      btn.onclick = function () { scriptAction('install-cancel', btn.getAttribute('data-install-cancel')); };
+    });
+    list.querySelectorAll('[data-install-log]').forEach(function (btn) {
+      btn.onclick = function () {
+        selectedId = btn.getAttribute('data-install-log'); logMode = 'install'; renderLogs();
+      };
+    });
     list.querySelectorAll('[data-log]').forEach(function (btn) {
-      btn.onclick = function () { selectedId = btn.getAttribute('data-log'); renderLogs(); };
+      btn.onclick = function () { selectedId = btn.getAttribute('data-log'); logMode = 'run'; renderLogs(); };
     });
     list.querySelectorAll('[data-ping]').forEach(function (btn) {
       btn.onclick = function () {
@@ -578,7 +664,10 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       return;
     }
     selectedId = target.id;
-    document.getElementById('logTitle').textContent = '（' + target.name + '）';
+    var showInstall = logMode === 'install' && target.deps
+      && (target.deps.installing || (target.deps.installLogs && target.deps.installLogs.length));
+    document.getElementById('logTitle').textContent = '（' + target.name
+      + (showInstall ? '・インストールログ' : '') + '）';
     var nearBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
     pre.textContent = (target.logs && target.logs.length)
       ? target.logs.join('\\n')
