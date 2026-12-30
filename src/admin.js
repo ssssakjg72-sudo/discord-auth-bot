@@ -49,6 +49,7 @@ const crypto = require('crypto');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
 const { getSettings, isOwnerId } = require('./settings');
 const { getMaintenance, setMaintenance, isStopped, maintenanceMessage } = require('./maintenance');
+const { messageDetails, summarizeMessage } = require('./message-log');
 const { getStats } = require('./stats');
 const scriptsRunner = require('./scripts');
 const { runnerPageHtml } = require('./runner');
@@ -748,10 +749,8 @@ async function handleSendMessage(req, res, deps, options = {}) {
 
 function serializeMessage(message) {
   const author = message.author || null;
-  const attachments = message.attachments
-    && typeof message.attachments.values === 'function'
-    ? [...message.attachments.values()]
-    : Array.isArray(message.attachments) ? message.attachments : [];
+  const details = messageDetails(message);
+  const content = String(message.content || '').slice(0, 4000);
   return {
     id: message.id,
     author: author ? {
@@ -761,17 +760,13 @@ function serializeMessage(message) {
       avatar: avatarUrl(author.id, author.avatar || null),
       bot: Boolean(author.bot),
     } : null,
-    content: String(message.content || '').slice(0, 4000),
+    content,
+    // 文字がないメッセージでも、添付・Embed・スタンプ等の内容が分かる表示文
+    displayContent: summarizeMessage(details, content),
     createdAt: message.createdAt ? new Date(message.createdAt).toISOString() : null,
     editedAt: message.editedAt ? new Date(message.editedAt).toISOString() : null,
-    attachments: attachments.slice(0, 10).map((a) => ({
-      name: String(a.name || '添付ファイル').slice(0, 100),
-      url: a.url || a.proxyURL || null,
-      contentType: a.contentType || null,
-    })).filter((a) => a.url && /^https:\/\//.test(a.url)),
-    embedCount: Array.isArray(message.embeds) ? message.embeds.length : 0,
-    stickerCount: message.stickers && typeof message.stickers.size === 'number'
-      ? message.stickers.size : 0,
+    ...details,
+    embedCount: details.embeds.length,
     pinned: Boolean(message.pinned),
     replyToMessageId: message.reference && message.reference.messageId
       ? String(message.reference.messageId) : null,
@@ -781,6 +776,28 @@ function serializeMessage(message) {
 
 function serializeHistoryEntry(guild, entry) {
   const channel = entry.channelId && guild ? guild.channels.cache.get(entry.channelId) : null;
+  const safeAttachments = (list) => (Array.isArray(list) ? list : [])
+    .filter((a) => a && a.url && /^https:\/\//.test(a.url));
+  const details = {
+    attachments: safeAttachments(entry.attachments),
+    embeds: Array.isArray(entry.embeds) ? entry.embeds : [],
+    stickers: Array.isArray(entry.stickers) ? entry.stickers : [],
+    stickerCount: entry.stickerCount || 0,
+    reactions: Array.isArray(entry.reactions) ? entry.reactions : [],
+    components: Array.isArray(entry.components) ? entry.components : [],
+    poll: entry.poll || null,
+    snapshots: Array.isArray(entry.snapshots) ? entry.snapshots : [],
+    system: Boolean(entry.system),
+    interactionName: entry.interactionName || null,
+    partial: Boolean(entry.partial),
+  };
+  const beforeDetails = entry.beforeDetails && typeof entry.beforeDetails === 'object'
+    ? {
+      ...entry.beforeDetails,
+      attachments: safeAttachments(entry.beforeDetails.attachments),
+      partial: Boolean(entry.partial),
+    }
+    : details;
   return {
     type: entry.type,
     at: entry.at || null,
@@ -793,9 +810,11 @@ function serializeHistoryEntry(guild, entry) {
     content: entry.content || '',
     before: entry.before || null,
     after: entry.after || null,
-    attachments: (Array.isArray(entry.attachments) ? entry.attachments : [])
-      .filter((a) => a && a.url && /^https:\/\//.test(a.url))
-      .map((a) => ({ name: String(a.name || '添付ファイル').slice(0, 100), url: a.url })),
+    displayContent: summarizeMessage(details, entry.content || ''),
+    displayBefore: summarizeMessage(beforeDetails, entry.before || ''),
+    displayAfter: summarizeMessage(details, entry.after || ''),
+    ...details,
+    beforeDetails,
     messageCreatedAt: entry.messageCreatedAt || null,
     url: entry.url || null,
     partial: Boolean(entry.partial),
@@ -1076,7 +1095,14 @@ function adminPageHtml() {
   .logmsg img.avatar{width:36px;height:36px;flex:0 0 auto}.logmsg .body{flex:1;min-width:0}
   .logmsg .head{font-size:13px;color:var(--muted);word-break:break-all}.logmsg .head strong{color:var(--text);font-size:14px}
   .logmsg .content{white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:1.6;margin-top:2px}
-  .logmsg .attach{font-size:13px;margin-top:4px;word-break:break-all}.logmsg .actions{margin-top:8px}.replyForm{margin-top:10px}.replyForm textarea{min-height:70px}
+  .logmsg .attach{font-size:13px;margin-top:6px;word-break:break-all}.logmsg .actions{margin-top:8px}.replyForm{margin-top:10px}.replyForm textarea{min-height:70px}
+  .logmsg .attachitem{margin-top:6px}.logmsg .attachitem img,.logmsg .embedcard img.embedimg{max-width:min(320px,100%);max-height:240px;border-radius:12px;display:block;margin-top:4px;object-fit:contain;background:var(--card2)}
+  .logmsg .embedcard{border-left:4px solid var(--accent);background:var(--card2);border-radius:12px;padding:10px 12px;margin-top:8px;overflow-wrap:anywhere}
+  .logmsg .embedcard .embedtitle{font-weight:800}.logmsg .embedcard .embeddesc{white-space:pre-wrap;margin-top:4px;line-height:1.6}
+  .logmsg .embedfield{margin-top:6px;font-size:14px}.logmsg .detail{font-size:14px;margin-top:6px;line-height:1.7;overflow-wrap:anywhere}
+  .logmsg .sticker{display:inline-block;text-align:center;margin:6px 8px 0 0;vertical-align:top}.logmsg .sticker img{width:96px;height:96px;object-fit:contain;display:block}
+  .logmsg .reactions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.logmsg .reaction{background:var(--card2);border:1px solid var(--border);border-radius:999px;padding:3px 10px;font-size:13px}
+  .logmsg .reaction img{width:18px;height:18px;vertical-align:-4px}
   .guildrow{display:flex;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:12px 14px;margin-bottom:10px;min-width:0}
   .guildrow img.avatar{width:36px;height:36px;flex:0 0 auto}.guildrow .meta{flex:1;min-width:0;word-break:break-all;font-size:14px}
   .dropzone{border:2.5px dashed var(--accent2);border-radius:20px;padding:26px 16px;text-align:center;background:color-mix(in srgb,var(--accent2) 8%,transparent);cursor:pointer;transition:background .15s,transform .15s}
@@ -1549,12 +1575,112 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
     var d = new Date(iso);
     return isNaN(d.getTime()) ? '' : d.toLocaleString('ja-JP');
   }
+  function fmtBytes(size) {
+    if (size == null || isNaN(size)) return '';
+    if (size < 1024) return size + 'B';
+    if (size < 1048576) return (size / 1024).toFixed(1) + 'KB';
+    return (size / 1048576).toFixed(1) + 'MB';
+  }
+  function isImageAttachment(a) {
+    return Boolean(a && ((a.contentType && a.contentType.indexOf('image/') === 0)
+      || /\\.(png|jpe?g|gif|webp|avif)(\\?|$)/i.test(a.name || a.url || '')));
+  }
   function attachHtml(attachments) {
     if (!attachments || !attachments.length) return '';
     return '<div class="attach">' + attachments.map(function (a) {
-      return '📎 <a href="' + esc(a.url) + '" target="_blank" rel="noopener noreferrer">'
-        + esc(a.name) + '</a>';
-    }).join('<br>') + '</div>';
+      var meta = [a.contentType || '', fmtBytes(a.size),
+        a.width && a.height ? a.width + '×' + a.height : '',
+        a.spoiler ? 'ネタバレ表示' : '',
+        a.description ? '説明: ' + a.description : ''].filter(Boolean).join(' / ');
+      var preview = isImageAttachment(a) && !a.spoiler
+        ? '<a href="' + esc(a.url) + '" target="_blank" rel="noopener noreferrer">'
+          + '<img src="' + esc(a.url) + '" alt="' + esc(a.name) + '" loading="lazy"></a>'
+        : '';
+      return '<div class="attachitem">📎 <a href="' + esc(a.url)
+        + '" target="_blank" rel="noopener noreferrer">' + esc(a.name) + '</a>'
+        + (meta ? ' <span class="muted">（' + esc(meta) + '）</span>' : '')
+        + preview + '</div>';
+    }).join('') + '</div>';
+  }
+  function embedsHtml(embeds) {
+    if (!embeds || !embeds.length) return '';
+    return embeds.map(function (e) {
+      var title = e.title
+        ? '<div class="embedtitle">' + (e.url
+          ? '<a href="' + esc(e.url) + '" target="_blank" rel="noopener noreferrer">'
+            + esc(e.title) + '</a>'
+          : esc(e.title)) + '</div>'
+        : '';
+      var fields = (e.fields || []).map(function (f) {
+        return '<div class="embedfield"><strong>' + esc(f.name) + '</strong><br>'
+          + esc(f.value) + '</div>';
+      }).join('');
+      var image = e.imageUrl || e.thumbnailUrl;
+      return '<div class="embedcard">🖼️ 埋め込み'
+        + (e.providerName ? ' <span class="muted">' + esc(e.providerName) + '</span>' : '')
+        + (e.authorName ? '<div class="muted">' + esc(e.authorName) + '</div>' : '')
+        + title
+        + (e.description ? '<div class="embeddesc">' + esc(e.description) + '</div>' : '')
+        + fields
+        + (image ? '<a href="' + esc(image) + '" target="_blank" rel="noopener noreferrer">'
+          + '<img class="embedimg" src="' + esc(image) + '" alt="埋め込み画像" loading="lazy"></a>' : '')
+        + (e.videoUrl ? '<div class="detail">🎬 <a href="' + esc(e.videoUrl)
+          + '" target="_blank" rel="noopener noreferrer">動画を開く</a></div>' : '')
+        + (e.footerText ? '<div class="muted">' + esc(e.footerText) + '</div>' : '')
+        + '</div>';
+    }).join('');
+  }
+  function stickersHtml(item) {
+    var stickers = item.stickers || [];
+    if (!stickers.length) {
+      return item.stickerCount
+        ? '<div class="detail">🏷️ スタンプ' + esc(item.stickerCount) + '件</div>' : '';
+    }
+    return '<div>' + stickers.map(function (st) {
+      var img = st.url
+        ? '<img src="' + esc(st.url) + '" alt="' + esc(st.name) + '" loading="lazy">' : '';
+      return '<span class="sticker">' + img + '🏷️ ' + esc(st.name) + '</span>';
+    }).join('') + '</div>';
+  }
+  function reactionsHtml(reactions) {
+    if (!reactions || !reactions.length) return '';
+    return '<div class="reactions">' + reactions.map(function (r) {
+      var emoji = r.emojiUrl
+        ? '<img src="' + esc(r.emojiUrl) + '" alt="' + esc(r.emojiName) + '">'
+        : esc(r.emojiName);
+      return '<span class="reaction">' + emoji + ' ×' + esc(r.count) + '</span>';
+    }).join('') + '</div>';
+  }
+  function otherDetailsHtml(item) {
+    var html = '';
+    if (item.poll && (item.poll.question || (item.poll.answers || []).length)) {
+      html += '<div class="detail">📊 投票'
+        + (item.poll.question ? '「' + esc(item.poll.question) + '」' : '')
+        + ((item.poll.answers || []).length
+          ? '<br>選択肢: ' + item.poll.answers.map(function (a) {
+              return esc(a.text) + (a.voteCount != null ? '（' + esc(a.voteCount) + '票）' : '');
+            }).join(' / ')
+          : '')
+        + '</div>';
+    }
+    (item.snapshots || []).forEach(function (snap) {
+      html += '<div class="detail">↪️ 転送メッセージ'
+        + (snap.content ? ': ' + esc(snap.content) : '') + '</div>'
+        + attachHtml(snap.attachments) + embedsHtml(snap.embeds) + stickersHtml(snap);
+    });
+    if ((item.components || []).length) {
+      html += '<div class="detail">🔘 '
+        + item.components.map(function (c) {
+            return esc(c.label || c.customId || 'ボタン・メニュー')
+              + ((c.options || []).length ? '（' + esc(c.options.join('、')) + '）' : '');
+          }).join('、')
+        + '</div>';
+    }
+    return html;
+  }
+  function messageDetailsHtml(item) {
+    return attachHtml(item.attachments) + embedsHtml(item.embeds)
+      + stickersHtml(item) + otherDetailsHtml(item) + reactionsHtml(item.reactions);
   }
   function logCanView() {
     return Boolean(state && state.guildId
@@ -1659,16 +1785,16 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           ? '<span class="badge delete">🗑️ 削除</span>'
           : '<span class="badge edit">✏️ 編集</span>';
         var main = e.type === 'delete'
-          ? esc(e.content || (e.partial ? '（内容を取得できませんでした）' : '（本文なし）'))
-          : '編集前: ' + esc(e.before || '（本文なし）')
-            + '\\n編集後: ' + esc(e.after || '（本文なし）');
+          ? esc(e.displayContent || e.content || '（内容を取得できませんでした）')
+          : '編集前: ' + esc(e.displayBefore || e.before || '（内容を取得できませんでした）')
+            + '\\n編集後: ' + esc(e.displayAfter || e.after || '（内容を取得できませんでした）');
         return '<div class="logmsg">'
           + (e.authorAvatar ? '<img class="avatar" src="' + esc(e.authorAvatar) + '" alt="">' : '')
           + '<div class="body"><div class="head">' + badge + ' <strong>'
           + esc(e.authorTag || '不明な投稿者') + '</strong> '
           + esc(fmtTime(e.at)) + (e.channelName ? ' ' + esc(e.channelName) : '')
           + '</div><div class="content">' + main + '</div>'
-          + attachHtml(e.attachments) + '</div></div>';
+          + messageDetailsHtml(e) + '</div></div>';
       }).join('');
       return;
     }
@@ -1686,8 +1812,6 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       if (m.editedAt) notes.push('編集済み');
       if (m.pinned) notes.push('ピン留め');
       if (m.replyToMessageId) notes.push('返信');
-      if (m.embedCount) notes.push('埋め込み' + m.embedCount + '件');
-      if (m.stickerCount) notes.push('スタンプ' + m.stickerCount + '件');
       var replyForm = openReplyId === m.id
         ? '<div class="replyForm">'
           + '<textarea id="replyContent" maxlength="4000" placeholder="返信内容を入力"></textarea>'
@@ -1703,8 +1827,8 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         + ' ' + esc(fmtTime(m.createdAt))
         + (notes.length ? '（' + esc(notes.join('・')) + '）' : '')
         + '</div><div class="content">'
-        + esc(m.content || '（本文なし）') + '</div>'
-        + attachHtml(m.attachments)
+        + esc(m.displayContent || m.content || '（内容を取得できませんでした）') + '</div>'
+        + messageDetailsHtml(m)
         + (logData.canSend && openReplyId !== m.id
           ? '<div class="actions"><button class="sub" data-reply="' + esc(m.id) + '">↩️ 返信</button></div>'
           : '')
