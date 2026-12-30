@@ -16,6 +16,13 @@
  * - POST /api/admin/entries  : /計 と同じデータを追加して即時稼働（要セッション）
  * - POST /api/admin/entries/delete : 追加データを取り除く（要セッション）
  * - POST /api/admin/message  : Bot経由でチャンネルへEmbedメッセージ送信（要セッション）
+ * - GET  /api/admin/messages : チャンネルの直近メッセージ＋削除・編集履歴（要セッション、
+ *                              ログイン者本人が管理者のサーバーのみ）
+ * - POST /api/admin/reply    : 指定メッセージへBotがリプライ返信（要セッション、
+ *                              送信者表示・内容チェック・レート制限は通常送信と同じ）
+ *
+ * Botの参加サーバー一覧（全サーバー）はオーナー専用。サーバー管理者には
+ * 画面にもAPI応答（stateの ownerGuilds）にも出さない。
  *
  * ログインは Discord公式OAuth（scope=identify）。
  * リダイレクトURIは既存の /auth を再利用し（state=admin.<nonce>）、
@@ -192,6 +199,8 @@ function guildList(client) {
       name: guild.name,
       memberCount: guild.memberCount || null,
       icon: guild.iconURL ? guild.iconURL({ size: 64 }) : null,
+      joinedAt: guild.joinedAt ? new Date(guild.joinedAt).toISOString() : null,
+      ownerId: guild.ownerId || null,
     }))
     .sort((a, b) => a.name.localeCompare(b.name, 'ja'));
 }
@@ -311,7 +320,11 @@ function entryLabel(guild, entry) {
 function statePayload(client, guildId, session = null) {
   const owner = session ? isOwnerId(session.uid) : true;
   const allowed = session && Array.isArray(session.guilds) ? new Set(session.guilds) : null;
-  const guilds = guildList(client).filter((g) => owner || !allowed || allowed.has(g.id));
+  const allGuilds = guildList(client);
+  const guilds = allGuilds
+    .filter((g) => owner || !allowed || allowed.has(g.id))
+    // 参加日・サーバーオーナー等の詳細はオーナー以外へ返さない
+    .map((g) => (owner ? g : { id: g.id, name: g.name, memberCount: g.memberCount, icon: g.icon }));
   // guildId未指定・不正な場合は先頭サーバーを既定選択にする。
   // これをしないと初回表示でチャンネル/ロールが空になり、画面側も
   // 未描画のselectへ値を入れようとして読み込みを繰り返してしまう。
@@ -357,8 +370,12 @@ function statePayload(client, guildId, session = null) {
               PermissionFlagsBits.SendMessages,
               PermissionFlagsBits.EmbedLinks,
             ]);
+            const canRead = !perms || perms.has([
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.ReadMessageHistory,
+            ]);
             const parent = channel.parent && channel.parent.name ? `${channel.parent.name} / ` : '';
-            return { id: channel.id, name: `${parent}#${channel.name}`, canSend };
+            return { id: channel.id, name: `${parent}#${channel.name}`, canSend, canRead };
           })
           .sort((a, b) => a.name.localeCompare(b.name, 'ja'))
       : [],
@@ -372,6 +389,14 @@ function statePayload(client, guildId, session = null) {
     })),
     // Bot経由メッセージを送れるサーバー（ログイン者本人が管理者のものだけ）
     sendableGuildIds: session && Array.isArray(session.sendGuilds) ? session.sendGuilds : [],
+    // Botの参加サーバー一覧はオーナー専用。オーナー以外にはキー自体を返さない
+    ...(owner ? {
+      ownerGuilds: allGuilds,
+      ownerGuildTotals: {
+        guildCount: allGuilds.length,
+        memberCount: allGuilds.reduce((sum, g) => sum + (g.memberCount || 0), 0),
+      },
+    } : {}),
     maintenance: getMaintenance(),
     // 選択肢が空のときに画面へ理由を出すための情報
     botGuildCount: client && client.guilds ? client.guilds.cache.size : 0,
@@ -506,7 +531,7 @@ async function handleAddEntry(req, res, deps) {
       ? `✅ 追加して稼働開始しました: ${entryLabel(guild, result.entry)}`
       : 'すでに稼働中です（重複のため追加していません）',
     effect,
-    state: statePayload(deps.client, guild.id, session),
+    state: statePayload(deps.client, guild.id, { ...session, sendGuilds: await adminGuildIds(deps.client, session.uid) }),
   });
 }
 
@@ -544,11 +569,11 @@ async function handleDeleteEntry(req, res, deps) {
     ok: true,
     removed: result.removed,
     message: result.removed ? `🗑️ 削除しました: ${entryLabel(guild, target)}` : 'その追加データは見つかりませんでした',
-    state: statePayload(deps.client, guild.id, session),
+    state: statePayload(deps.client, guild.id, { ...session, sendGuilds: await adminGuildIds(deps.client, session.uid) }),
   });
 }
 
-async function handleSendMessage(req, res, deps) {
+async function handleSendMessage(req, res, deps, options = {}) {
   if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
   const session = requireSession(req, res);
   if (!session) return undefined;
@@ -603,8 +628,29 @@ async function handleSendMessage(req, res, deps) {
       error: `送信できませんでした:\n・${contentReasons.join('\n・')}`,
     });
   }
-  // 同じ内容の連投防止（5分以内・同じサーバー）
-  const sendHash = crypto.createHash('sha256').update(`${title}\n${content}`).digest('hex');
+  // リプライ返信の場合: 返信先メッセージがこのチャンネルに実在するか確認
+  const replyToMessageId = parsed.replyToMessageId ? String(parsed.replyToMessageId) : null;
+  if (options.requireReply && !replyToMessageId) {
+    return sendAdminJson(res, 400, { ok: false, error: '返信先メッセージを選んでください' });
+  }
+  let replyTarget = null;
+  if (replyToMessageId) {
+    if (!/^\d{17,20}$/.test(replyToMessageId) || !channel.messages
+      || typeof channel.messages.fetch !== 'function') {
+      return sendAdminJson(res, 400, { ok: false, error: '返信先メッセージが正しくありません' });
+    }
+    replyTarget = await channel.messages.fetch(replyToMessageId).catch(() => null);
+    if (!replyTarget) {
+      return sendAdminJson(res, 404, {
+        ok: false,
+        error: '返信先のメッセージが見つかりませんでした（削除された可能性があります）。ログを更新してください。',
+      });
+    }
+  }
+
+  // 同じ内容の連投防止（5分以内・同じサーバー。返信先が違えば別扱い）
+  const sendHash = crypto.createHash('sha256')
+    .update(`${title}\n${content}\n${replyToMessageId || ''}`).digest('hex');
   const recentKey = `${session.uid}:${guild.id}`;
   const recent = recentSends.get(recentKey);
   if (recent && recent.hash === sendHash && Date.now() - recent.at < 5 * 60 * 1000) {
@@ -638,13 +684,20 @@ async function handleSendMessage(req, res, deps) {
     const tokens = content.match(/<@!?(\d+)>|<@&(\d+)>|@everyone|@here/g) || [];
     mentionLine = [...new Set(tokens)].join(' ');
   }
-  const sent = await channel.send({
+  const sendOptions = {
     ...(mentionLine ? { content: mentionLine } : {}),
     embeds: [embed],
     allowedMentions: allowMentions
-      ? { parse: ['users', 'roles', 'everyone'] }
-      : { parse: [] },
-  });
+      ? { parse: ['users', 'roles', 'everyone'], repliedUser: true }
+      : { parse: [], repliedUser: false },
+  };
+  // リプライ形式（返信先への参照付き）で送る。返信先が直前に消えた場合はエラーにする
+  const sent = replyTarget
+    ? await channel.send({
+        ...sendOptions,
+        reply: { messageReference: replyTarget.id, failIfNotExists: true },
+      })
+    : await channel.send(sendOptions);
 
   recentSends.set(recentKey, { hash: sendHash, at: Date.now() });
   recordSend(session.uid);
@@ -653,11 +706,15 @@ async function handleSendMessage(req, res, deps) {
       guild,
       getSettings(guild.id),
       new EmbedBuilder()
-        .setTitle('📨 管理ページからメッセージ送信')
+        .setTitle(replyTarget ? '↩️ 管理ページからリプライ返信' : '📨 管理ページからメッセージ送信')
         .setColor(0x5865f2)
         .setAuthor({ name: senderName, iconURL: icon })
         .setDescription(
           `送信者: <@${session.uid}>（${senderName}）\n送信先: <#${channel.id}>\n`
+          + (replyTarget
+            ? `返信先: ${replyTarget.author ? `<@${replyTarget.author.id}>` : '不明'}`
+              + `${replyTarget.url ? `（${replyTarget.url}）` : ''}\n`
+            : '')
           + `メンション: ${allowMentions ? '許可' : '無効'}\n`
           + `内容:\n${content.slice(0, 1000)}${content.length > 1000 ? '…' : ''}`)
         .setTimestamp(),
@@ -665,9 +722,145 @@ async function handleSendMessage(req, res, deps) {
   }
   return sendAdminJson(res, 200, {
     ok: true,
-    message: `✅ #${channel.name} に送信しました（送信者: ${senderName} と表示されます）`,
+    message: replyTarget
+      ? `✅ #${channel.name} でリプライ返信しました（送信者: ${senderName} と表示されます）`
+      : `✅ #${channel.name} に送信しました（送信者: ${senderName} と表示されます）`,
     messageId: sent.id,
+    replyToMessageId: replyTarget ? replyTarget.id : null,
     url: sent.url || null,
+  });
+}
+
+function serializeMessage(message) {
+  const author = message.author || null;
+  const attachments = message.attachments
+    && typeof message.attachments.values === 'function'
+    ? [...message.attachments.values()]
+    : Array.isArray(message.attachments) ? message.attachments : [];
+  return {
+    id: message.id,
+    author: author ? {
+      id: author.id,
+      name: author.globalName || author.username || author.tag || '不明',
+      tag: author.tag || author.username || null,
+      avatar: avatarUrl(author.id, author.avatar || null),
+      bot: Boolean(author.bot),
+    } : null,
+    content: String(message.content || '').slice(0, 4000),
+    createdAt: message.createdAt ? new Date(message.createdAt).toISOString() : null,
+    editedAt: message.editedAt ? new Date(message.editedAt).toISOString() : null,
+    attachments: attachments.slice(0, 10).map((a) => ({
+      name: String(a.name || '添付ファイル').slice(0, 100),
+      url: a.url || a.proxyURL || null,
+      contentType: a.contentType || null,
+    })).filter((a) => a.url && /^https:\/\//.test(a.url)),
+    embedCount: Array.isArray(message.embeds) ? message.embeds.length : 0,
+    stickerCount: message.stickers && typeof message.stickers.size === 'number'
+      ? message.stickers.size : 0,
+    pinned: Boolean(message.pinned),
+    replyToMessageId: message.reference && message.reference.messageId
+      ? String(message.reference.messageId) : null,
+    url: message.url || null,
+  };
+}
+
+function serializeHistoryEntry(guild, entry) {
+  const channel = entry.channelId && guild ? guild.channels.cache.get(entry.channelId) : null;
+  return {
+    type: entry.type,
+    at: entry.at || null,
+    messageId: entry.messageId || null,
+    channelId: entry.channelId || null,
+    channelName: channel ? `#${channel.name}` : null,
+    authorId: entry.authorId || null,
+    authorTag: entry.authorTag || null,
+    authorAvatar: entry.authorId ? avatarUrl(entry.authorId, null) : null,
+    content: entry.content || '',
+    before: entry.before || null,
+    after: entry.after || null,
+    attachments: (Array.isArray(entry.attachments) ? entry.attachments : [])
+      .filter((a) => a && a.url && /^https:\/\//.test(a.url))
+      .map((a) => ({ name: String(a.name || '添付ファイル').slice(0, 100), url: a.url })),
+    messageCreatedAt: entry.messageCreatedAt || null,
+    url: entry.url || null,
+    partial: Boolean(entry.partial),
+  };
+}
+
+/**
+ * チャンネルの直近メッセージ＋削除・編集履歴を返す。
+ * 閲覧できるのはログイン者本人が管理者／サーバーオーナーのサーバーだけ
+ * （Botオーナーでも、自分が管理者でないサーバーは見られない）。
+ */
+async function handleMessages(req, res, deps, url) {
+  const session = requireSession(req, res);
+  if (!session) return undefined;
+  const guild = deps.client
+    ? deps.client.guilds.cache.get(String(url.searchParams.get('guildId') || '')) : null;
+  if (!guild) return sendAdminJson(res, 400, { ok: false, error: 'サーバーを選んでください' });
+  if (!await canManageGuild(deps.client, guild, session.uid)) {
+    return sendAdminJson(res, 403, {
+      ok: false,
+      error: 'あなたが管理者（Administrator）またはサーバーオーナーのサーバーのログだけ見られます。',
+    });
+  }
+  const channel = guild.channels.cache.get(String(url.searchParams.get('channelId') || ''))
+    || await guild.channels.fetch(String(url.searchParams.get('channelId') || '')).catch(() => null);
+  if (!channel || !channel.isTextBased() || !channel.messages
+    || typeof channel.messages.fetch !== 'function') {
+    return sendAdminJson(res, 400, { ok: false, error: 'チャンネルを選んでください' });
+  }
+  const me = guild.members.me;
+  const perms = me && channel.permissionsFor ? channel.permissionsFor(me) : null;
+  if (perms && !perms.has([
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.ReadMessageHistory,
+  ])) {
+    return sendAdminJson(res, 403, {
+      ok: false,
+      error: 'Botにそのチャンネルの閲覧権限がありません（チャンネルを見る／メッセージ履歴を読むを確認してください）',
+    });
+  }
+  const canSend = !perms || perms.has([
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.SendMessages,
+    PermissionFlagsBits.EmbedLinks,
+  ]);
+
+  const limitRaw = url.searchParams.get('limit');
+  const limitParam = limitRaw === null ? NaN : Number(limitRaw);
+  const limit = Number.isFinite(limitParam)
+    ? Math.min(50, Math.max(1, Math.floor(limitParam))) : 30;
+  const before = String(url.searchParams.get('before') || '');
+  const fetchOptions = { limit };
+  if (before) {
+    if (!/^\d{17,20}$/.test(before)) {
+      return sendAdminJson(res, 400, { ok: false, error: 'ページ指定が正しくありません' });
+    }
+    fetchOptions.before = before;
+  }
+  const fetched = await channel.messages.fetch(fetchOptions);
+  const list = fetched && typeof fetched.values === 'function'
+    ? [...fetched.values()] : Array.isArray(fetched) ? fetched : [];
+  // Discordは新しい順で返すので、画面では古い順（チャット表示）に並べ替える
+  const messages = list.map(serializeMessage).reverse();
+
+  // 削除・編集履歴（このチャンネル分・新しい順・直近50件まで）
+  const settings = getSettings(guild.id);
+  const history = (Array.isArray(settings.messageHistory) ? settings.messageHistory : [])
+    .filter((entry) => entry && entry.channelId === channel.id)
+    .slice(-50)
+    .reverse()
+    .map((entry) => serializeHistoryEntry(guild, entry));
+
+  return sendAdminJson(res, 200, {
+    ok: true,
+    guildId: guild.id,
+    channel: { id: channel.id, name: `#${channel.name}`, canSend },
+    messages,
+    hasMore: list.length >= limit,
+    history,
+    messageLogEnabled: settings.messageLogEnabled !== false,
   });
 }
 
@@ -737,7 +930,7 @@ function adminPageHtml() {
     #main { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:16px; align-items:start; }
     #main[hidden] { display:none !important; }
     #main .card { margin-bottom:0; }
-    #messageCard, #maintenanceCard { grid-column:1 / -1; }
+    #messageCard, #maintenanceCard, #logCard, #ownerGuildsCard { grid-column:1 / -1; }
   }
   @media (max-width: 520px) {
     body { padding:12px; }
@@ -768,6 +961,32 @@ function adminPageHtml() {
   textarea { resize:vertical; min-height:110px; line-height:1.6; font-family:inherit; }
   .check { display:flex; gap:8px; align-items:flex-start; font-size:14px; color:#dbdee1; margin:14px 0; }
   .check input { width:20px; height:20px; margin-top:1px; flex:0 0 auto; }
+  .tabs { display:flex; gap:8px; flex-wrap:wrap; margin:14px 0 10px; }
+  .tabs button { background:#3f4147; font-size:14px; padding:10px 14px; }
+  .tabs button.active { background:#5865f2; }
+  .loglist { max-height:560px; overflow-y:auto; padding-right:2px; }
+  .logmsg { display:flex; gap:10px; background:#1e1f22; border-radius:10px;
+    padding:10px 12px; margin-bottom:8px; min-width:0; }
+  .logmsg img.avatar { width:36px; height:36px; flex:0 0 auto; }
+  .logmsg .body { flex:1; min-width:0; }
+  .logmsg .head { font-size:13px; color:#b5bac1; word-break:break-all; }
+  .logmsg .head strong { color:#f2f3f5; font-size:14px; }
+  .logmsg .content { white-space:pre-wrap; overflow-wrap:anywhere; font-size:15px;
+    line-height:1.6; margin-top:2px; }
+  .logmsg .attach { font-size:13px; margin-top:4px; word-break:break-all; }
+  .logmsg .attach a { color:#00a8fc; }
+  .logmsg .actions { margin-top:8px; }
+  .replyForm { margin-top:10px; }
+  .replyForm textarea { min-height:70px; }
+  .badge { display:inline-block; border-radius:6px; padding:1px 7px; font-size:12px;
+    font-weight:700; color:#fff; background:#4e5058; }
+  .badge.delete { background:#da373c; }
+  .badge.edit { background:#b58900; }
+  .badge.bot { background:#5865f2; }
+  .guildrow { display:flex; gap:10px; align-items:center; background:#1e1f22;
+    border-radius:10px; padding:10px 12px; margin-bottom:8px; min-width:0; }
+  .guildrow img.avatar { width:36px; height:36px; flex:0 0 auto; }
+  .guildrow .meta { flex:1; min-width:0; word-break:break-all; font-size:14px; }
 </style>
 </head>
 <body>
@@ -813,6 +1032,12 @@ function adminPageHtml() {
       <p class="muted" id="total"></p>
       <div id="list"></div>
     </div>
+    <div class="card" id="ownerGuildsCard" hidden>
+      <h2>🌐 Botの参加サーバー一覧（オーナー専用）</h2>
+      <p class="muted">Botが入っているサーバーです。この一覧はオーナーが見ているときだけ表示されます（サーバー管理者には表示されません）。</p>
+      <p id="ownerGuildTotals"></p>
+      <div id="ownerGuildList"></div>
+    </div>
     <div class="card" id="maintenanceCard">
       <h2>🛠️ メンテナンスモード</h2>
       <p class="muted">「停止する」にチェックした機能だけ止まります。認証（パネル・コード照合・ロール付与）と管理系（/計・管理ページ・オーナー確認・認証設定）は常時稼働で止められません。</p>
@@ -848,6 +1073,24 @@ function adminPageHtml() {
         <span>メンションを有効にする（上限5件。@everyone / @here は使えません。普段はOFFのままがおすすめ）</span></label>
       <p><button id="sendMsg">Botから送信する</button></p>
       <p id="msg3"></p>
+    </div>
+    <div class="card" id="logCard">
+      <h2>💬 メッセージログ・リプライ返信</h2>
+      <p class="muted">上のサーバー選択で選んだサーバーのチャンネルの直近メッセージと、削除・編集履歴が見られます。見られるのは、あなたが管理者（Administrator）またはサーバーオーナーのサーバーだけです。各メッセージの「返信」から、Botがリプライ形式で返信します（送信者の名前とアイコン付き。内容チェックと1分3回までの制限は通常送信と同じです）。</p>
+      <div class="alert" id="logNotMyGuild" hidden>このサーバーではあなたは管理者ではないため、メッセージログは見られません。自分が管理者のサーバーを選んでください。</div>
+      <label for="logChannel">チャンネル</label>
+      <div class="row">
+        <select id="logChannel" class="grow"><option value="">読み込み中…</option></select>
+        <button class="sub" id="logReload">ログ更新</button>
+      </div>
+      <div class="tabs">
+        <button id="tabMessages" class="active">直近メッセージ</button>
+        <button id="tabHistory">削除・編集履歴</button>
+      </div>
+      <p id="logStatus" class="muted" role="status"></p>
+      <p><button class="sub" id="logMore" hidden>もっと前を見る</button></p>
+      <div class="loglist" id="logList"></div>
+      <p id="msg5"></p>
     </div>
   </div>
 </div>
@@ -1042,6 +1285,8 @@ function adminPageHtml() {
       noChannel.hidden = true;
     }
     renderMaintenance();
+    renderOwnerGuilds();
+    renderLogChannels();
 
     if (state.types.length) {
       var prevType = typeSel.value;
@@ -1069,6 +1314,259 @@ function adminPageHtml() {
       btn.onclick = function () { removeEntry(Number(btn.getAttribute('data-del'))); };
     });
   }
+
+  // ---- 参加サーバー一覧（オーナー専用。APIもオーナー以外には返さない） ----
+  function renderOwnerGuilds() {
+    var card = document.getElementById('ownerGuildsCard');
+    var guilds = state && Array.isArray(state.ownerGuilds) ? state.ownerGuilds : null;
+    if (!guilds) { card.hidden = true; return; }
+    card.hidden = false;
+    var totals = state.ownerGuildTotals || {
+      guildCount: guilds.length,
+      memberCount: guilds.reduce(function (sum, g) { return sum + (g.memberCount || 0); }, 0),
+    };
+    document.getElementById('ownerGuildTotals').textContent =
+      '合計 ' + totals.guildCount + 'サーバー / 合計メンバー ' + totals.memberCount + '人';
+    var list = document.getElementById('ownerGuildList');
+    if (!guilds.length) {
+      list.innerHTML = '<p class="muted">Botはまだどのサーバーにも入っていません。</p>';
+      return;
+    }
+    list.innerHTML = guilds.slice().sort(function (a, b) {
+      return (b.memberCount || 0) - (a.memberCount || 0);
+    }).map(function (g) {
+      var joined = g.joinedAt ? new Date(g.joinedAt).toLocaleDateString('ja-JP') : '不明';
+      var icon = g.icon
+        ? '<img class="avatar" src="' + esc(g.icon) + '" alt="">'
+        : '<img class="avatar" src="https://cdn.discordapp.com/embed/avatars/0.png" alt="">';
+      return '<div class="guildrow">' + icon + '<div class="meta"><strong>' + esc(g.name)
+        + '</strong><br><span class="muted">メンバー '
+        + (g.memberCount == null ? '不明' : g.memberCount + '人')
+        + ' / Bot参加日 ' + esc(joined) + ' / サーバーID ' + esc(g.id) + '</span></div></div>';
+    }).join('');
+  }
+
+  // ---- メッセージログ・リプライ返信 ----
+  var logTab = 'messages';
+  var logData = null; // { guildId, channelId, messages, history, hasMore, canSend }
+  var logSeq = 0;
+  var openReplyId = null;
+
+  function fmtTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    return isNaN(d.getTime()) ? '' : d.toLocaleString('ja-JP');
+  }
+  function attachHtml(attachments) {
+    if (!attachments || !attachments.length) return '';
+    return '<div class="attach">' + attachments.map(function (a) {
+      return '📎 <a href="' + esc(a.url) + '" target="_blank" rel="noopener noreferrer">'
+        + esc(a.name) + '</a>';
+    }).join('<br>') + '</div>';
+  }
+  function logCanView() {
+    return Boolean(state && state.guildId
+      && (state.sendableGuildIds || []).includes(state.guildId));
+  }
+
+  function renderLogChannels() {
+    var sel = document.getElementById('logChannel');
+    var prev = sel.value;
+    var readable = state ? state.channels.filter(function (c) { return c.canRead; }) : [];
+    sel.innerHTML = readable.length
+      ? readable.map(function (c) {
+          return '<option value="' + esc(c.id) + '">' + esc(c.name)
+            + (c.canSend ? '' : '（返信不可・Bot送信権限なし）') + '</option>';
+        }).join('')
+      : '<option value="">（見られるチャンネルがありません）</option>';
+    if (prev && readable.some(function (c) { return c.id === prev; })) sel.value = prev;
+    var canView = logCanView();
+    document.getElementById('logNotMyGuild').hidden = canView || !state || !state.guildId;
+    sel.disabled = !canView || !readable.length;
+    document.getElementById('logReload').disabled = !canView || !readable.length;
+    if (!canView || !readable.length) {
+      logData = null;
+      document.getElementById('logList').innerHTML = '';
+      document.getElementById('logMore').hidden = true;
+      document.getElementById('logStatus').textContent = !state || !state.guildId
+        ? 'サーバーを選んでください。'
+        : !canView
+          ? '自分が管理者のサーバーを選ぶとログが見られます。'
+          : 'Botが見られるチャンネルがありません。チャンネル権限でBotのロールに「チャンネルを見る」「メッセージ履歴を読む」を許可してください。';
+      return;
+    }
+    // 同じサーバー・チャンネルを既に読み込み済みなら再取得しない
+    if (logData && logData.guildId === state.guildId && logData.channelId === sel.value) {
+      renderLogList();
+      return;
+    }
+    loadMessages('');
+  }
+
+  function loadMessages(before) {
+    var sel = document.getElementById('logChannel');
+    if (!state || !state.guildId || !sel.value || !logCanView()) return;
+    var seq = ++logSeq;
+    var guildId = state.guildId;
+    var channelId = sel.value;
+    var msg5 = document.getElementById('msg5');
+    document.getElementById('logStatus').textContent = 'ログを読み込み中…';
+    api('/api/admin/messages?guildId=' + encodeURIComponent(guildId)
+      + '&channelId=' + encodeURIComponent(channelId)
+      + (before ? '&before=' + encodeURIComponent(before) : ''))
+      .then(function (r) {
+        if (seq !== logSeq) return;
+        if (!r.data.ok) {
+          document.getElementById('logStatus').textContent = '';
+          show(msg5, r.data.error || 'ログを読み込めませんでした', false);
+          return;
+        }
+        if (before && logData && logData.guildId === guildId && logData.channelId === channelId) {
+          logData.messages = r.data.messages.concat(logData.messages);
+          logData.hasMore = r.data.hasMore;
+          logData.canSend = r.data.channel.canSend;
+        } else {
+          logData = {
+            guildId: guildId,
+            channelId: channelId,
+            messages: r.data.messages,
+            history: r.data.history,
+            hasMore: r.data.hasMore,
+            canSend: r.data.channel.canSend,
+            messageLogEnabled: r.data.messageLogEnabled,
+          };
+          openReplyId = null;
+        }
+        show(msg5, '', true);
+        renderLogList();
+      })
+      .catch(function () {
+        if (seq !== logSeq) return;
+        document.getElementById('logStatus').textContent = '';
+        show(msg5, '通信エラー。Botが起動中か確認して、「ログ更新」を押してください。', false);
+      });
+  }
+
+  function renderLogList() {
+    var list = document.getElementById('logList');
+    document.getElementById('tabMessages').className = logTab === 'messages' ? 'active' : '';
+    document.getElementById('tabHistory').className = logTab === 'history' ? 'active' : '';
+    if (!logData) { list.innerHTML = ''; return; }
+    if (logTab === 'history') {
+      document.getElementById('logMore').hidden = true;
+      document.getElementById('logStatus').textContent =
+        'このチャンネルの削除・編集履歴 ' + logData.history.length + '件（直近50件まで・新しい順）'
+        + (logData.messageLogEnabled === false
+          ? '。※削除ログは現在OFFです（/削除ログ設定 でONにできます）' : '');
+      if (!logData.history.length) {
+        list.innerHTML = '<p class="muted">このチャンネルの削除・編集履歴はまだありません。</p>';
+        return;
+      }
+      list.innerHTML = logData.history.map(function (e) {
+        var badge = e.type === 'delete'
+          ? '<span class="badge delete">🗑️ 削除</span>'
+          : '<span class="badge edit">✏️ 編集</span>';
+        var main = e.type === 'delete'
+          ? esc(e.content || (e.partial ? '（内容を取得できませんでした）' : '（本文なし）'))
+          : '編集前: ' + esc(e.before || '（本文なし）')
+            + '\n編集後: ' + esc(e.after || '（本文なし）');
+        return '<div class="logmsg">'
+          + (e.authorAvatar ? '<img class="avatar" src="' + esc(e.authorAvatar) + '" alt="">' : '')
+          + '<div class="body"><div class="head">' + badge + ' <strong>'
+          + esc(e.authorTag || '不明な投稿者') + '</strong> '
+          + esc(fmtTime(e.at)) + (e.channelName ? ' ' + esc(e.channelName) : '')
+          + '</div><div class="content">' + main + '</div>'
+          + attachHtml(e.attachments) + '</div></div>';
+      }).join('');
+      return;
+    }
+    document.getElementById('logStatus').textContent =
+      '直近メッセージ ' + logData.messages.length + '件（古い順）'
+      + (logData.canSend ? '' : '。このチャンネルではBotに送信権限がないため返信できません。');
+    document.getElementById('logMore').hidden = !logData.hasMore || !logData.messages.length;
+    if (!logData.messages.length) {
+      list.innerHTML = '<p class="muted">このチャンネルにはまだメッセージがありません。</p>';
+      return;
+    }
+    list.innerHTML = logData.messages.map(function (m) {
+      var author = m.author || { name: '不明', avatar: '', bot: false };
+      var notes = [];
+      if (m.editedAt) notes.push('編集済み');
+      if (m.pinned) notes.push('ピン留め');
+      if (m.replyToMessageId) notes.push('返信');
+      if (m.embedCount) notes.push('埋め込み' + m.embedCount + '件');
+      if (m.stickerCount) notes.push('スタンプ' + m.stickerCount + '件');
+      var replyForm = openReplyId === m.id
+        ? '<div class="replyForm">'
+          + '<textarea id="replyContent" maxlength="4000" placeholder="返信内容を入力"></textarea>'
+          + '<label class="check"><input type="checkbox" id="replyMentions">'
+          + '<span>返信先とメンションへ通知する（上限5件。@everyone / @here は使えません）</span></label>'
+          + '<p class="row"><button data-reply-send="' + esc(m.id) + '">Botでリプライ返信する</button>'
+          + '<button class="sub" data-reply-cancel="1">キャンセル</button></p></div>'
+        : '';
+      return '<div class="logmsg">'
+        + (author.avatar ? '<img class="avatar" src="' + esc(author.avatar) + '" alt="">' : '')
+        + '<div class="body"><div class="head"><strong>' + esc(author.name) + '</strong>'
+        + (author.bot ? ' <span class="badge bot">BOT</span>' : '')
+        + ' ' + esc(fmtTime(m.createdAt))
+        + (notes.length ? '（' + esc(notes.join('・')) + '）' : '')
+        + '</div><div class="content">'
+        + esc(m.content || '（本文なし）') + '</div>'
+        + attachHtml(m.attachments)
+        + (logData.canSend && openReplyId !== m.id
+          ? '<div class="actions"><button class="sub" data-reply="' + esc(m.id) + '">↩️ 返信</button></div>'
+          : '')
+        + replyForm + '</div></div>';
+    }).join('');
+    list.querySelectorAll('[data-reply]').forEach(function (btn) {
+      btn.onclick = function () {
+        openReplyId = btn.getAttribute('data-reply');
+        renderLogList();
+        var area = document.getElementById('replyContent');
+        if (area) area.focus();
+      };
+    });
+    list.querySelectorAll('[data-reply-cancel]').forEach(function (btn) {
+      btn.onclick = function () { openReplyId = null; renderLogList(); };
+    });
+    list.querySelectorAll('[data-reply-send]').forEach(function (btn) {
+      btn.onclick = function () { sendReply(btn.getAttribute('data-reply-send'), btn); };
+    });
+  }
+
+  function sendReply(messageId, btn) {
+    var msg5 = document.getElementById('msg5');
+    var area = document.getElementById('replyContent');
+    var content = area ? area.value.trim() : '';
+    if (!content) { show(msg5, '返信内容を入力してください', false); return; }
+    var allowMentions = document.getElementById('replyMentions').checked;
+    if (allowMentions && !confirm('返信先とメンションへ通知されます。送信しますか？')) return;
+    btn.disabled = true;
+    api('/api/admin/reply', {
+      method: 'POST',
+      body: JSON.stringify({
+        guildId: logData.guildId,
+        channelId: logData.channelId,
+        replyToMessageId: messageId,
+        content: content,
+        allowMentions: allowMentions,
+      }),
+    }).then(function (r) {
+      btn.disabled = false;
+      if (!r.data.ok) { show(msg5, r.data.error || '返信できませんでした', false); return; }
+      openReplyId = null;
+      show(msg5, r.data.message, true);
+      loadMessages('');
+    }).catch(function () { btn.disabled = false; show(msg5, '通信エラー', false); });
+  }
+
+  document.getElementById('logChannel').onchange = function () { logData = null; loadMessages(''); };
+  document.getElementById('logReload').onclick = function () { loadMessages(''); };
+  document.getElementById('logMore').onclick = function () {
+    if (logData && logData.messages.length) loadMessages(logData.messages[0].id);
+  };
+  document.getElementById('tabMessages').onclick = function () { logTab = 'messages'; renderLogList(); };
+  document.getElementById('tabHistory').onclick = function () { logTab = 'history'; renderLogList(); };
 
   function renderMaintenance() {
     var m = (state && state.maintenance) || { enabled: false, reason: '', stopped: {}, categories: [] };
@@ -1286,6 +1784,14 @@ async function handleAdminRoute(req, res, url, deps = {}) {
     }
     if (url.pathname === '/api/admin/message' && req.method === 'POST') {
       await handleSendMessage(req, res, deps);
+      return true;
+    }
+    if (url.pathname === '/api/admin/messages' && req.method === 'GET') {
+      await handleMessages(req, res, deps, url);
+      return true;
+    }
+    if (url.pathname === '/api/admin/reply' && req.method === 'POST') {
+      await handleSendMessage(req, res, deps, { requireReply: true });
       return true;
     }
     if (url.pathname === '/api/admin/maintenance' && req.method === 'POST') {
