@@ -14,6 +14,16 @@
  *   - 認証コードは本人ID入り署名付き・有効期限10分・他人のコードは使えない
  *   - すでにロールを持っている人への再付与はしない
  *   - 認証の成否を管理用ログチャンネルへ送信
+ *
+ * 嵐（レイド）対策（src/raid.js）:
+ *   - 参加ラッシュ検知で嵐モード発動 → 認証（自動承認）を一時停止、認証レベル引き上げ、自動解除
+ *   - 新規アカウント参加のログ＋任意で自動キック
+ *   - 連投・メンション連打の削除＋タイムアウト
+ *
+ * 参加リクエスト（メンバーシップスクリーニング）について:
+ *   DiscordのBot APIではスクリーニングの承認・却下はできない。
+ *   そのため「参加は即時（スクリーニング無効）→ Web認証が通った人に自動でロール付与」
+ *   という構成が実質の自動承認になる。嵐モード中はこの自動承認も止まる。
  */
 
 const {
@@ -34,6 +44,7 @@ const {
 const { verifyCode, accountAgeDays, accountCreatedAt } = require('./src/auth-code');
 const { getSettings, saveSettings } = require('./src/settings');
 const { startHttpServer } = require('./src/http-server');
+const { createRaidProtection, isRaidActive, raidRemainingMinutes } = require('./src/raid');
 
 const { BOT_TOKEN, CLIENT_ID, GUILD_ID, AUTH_SECRET } = process.env;
 if (!BOT_TOKEN || !CLIENT_ID || !AUTH_SECRET) {
@@ -58,6 +69,29 @@ const commands = [
     .setName('認証パネル')
     .setDescription('認証ボタン付きパネルをこのチャンネルに投稿します（管理者のみ）')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+  new SlashCommandBuilder()
+    .setName('嵐対策設定')
+    .setDescription('嵐（レイド）対策の設定を変更・確認します（管理者のみ）')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addBooleanOption((o) => o.setName('有効').setDescription('嵐対策全体のON/OFF').setRequired(false))
+    .addIntegerOption((o) =>
+      o.setName('参加人数しきい値').setDescription('時間窓内に何人参加したら嵐モードにするか（既定10人）').setMinValue(2).setMaxValue(500).setRequired(false),
+    )
+    .addIntegerOption((o) =>
+      o.setName('時間窓秒').setDescription('参加ラッシュを数える時間窓・秒（既定60秒）').setMinValue(5).setMaxValue(3600).setRequired(false),
+    )
+    .addIntegerOption((o) =>
+      o.setName('嵐モード分').setDescription('嵐モードの継続時間・分（既定10分）').setMinValue(1).setMaxValue(1440).setRequired(false),
+    )
+    .addBooleanOption((o) =>
+      o.setName('新規自動キック').setDescription('作成日が浅いアカウントの参加を自動キックするか（既定OFF）').setRequired(false),
+    )
+    .addBooleanOption((o) =>
+      o.setName('スパム対策').setDescription('連投・メンション連打の削除＋タイムアウト（既定ON）').setRequired(false),
+    )
+    .addBooleanOption((o) =>
+      o.setName('嵐モード解除').setDescription('ONにすると発動中の嵐モードを今すぐ解除します').setRequired(false),
+    ),
 ].map((c) => c.toJSON());
 
 async function registerCommands() {
@@ -88,7 +122,21 @@ async function sendLog(guild, settings, embed) {
   }
 }
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages],
+});
+
+const raid = createRaidProtection({ sendLog });
+
+// 嵐対策: 参加ラッシュ・新規アカウント検知
+client.on('guildMemberAdd', (member) => {
+  raid.handleMemberAdd(member).catch((err) => console.error('嵐対策（参加）エラー:', err));
+});
+
+// 嵐対策: 連投・メンション連打検知
+client.on('messageCreate', (message) => {
+  raid.handleMessage(message).catch((err) => console.error('嵐対策（スパム）エラー:', err));
+});
 
 client.once('ready', () => {
   console.log(`ログイン完了: ${client.user.tag}`);
@@ -113,6 +161,44 @@ client.on('interactionCreate', async (interaction) => {
           `・ログチャンネル: ${settings.logChannelId ? `<#${settings.logChannelId}>` : '未設定'}\n` +
           `・作成日しきい値: ${settings.minAccountAgeDays}日\n\n` +
           `次に認証用チャンネルで /認証パネル を実行してください。`,
+      });
+      return;
+    }
+
+    // ---- /嵐対策設定 ----
+    if (interaction.isChatInputCommand() && interaction.commandName === '嵐対策設定') {
+      const patch = {};
+      const enabled = interaction.options.getBoolean('有効');
+      const threshold = interaction.options.getInteger('参加人数しきい値');
+      const windowSeconds = interaction.options.getInteger('時間窓秒');
+      const durationMinutes = interaction.options.getInteger('嵐モード分');
+      const autoKick = interaction.options.getBoolean('新規自動キック');
+      const spam = interaction.options.getBoolean('スパム対策');
+      const release = interaction.options.getBoolean('嵐モード解除');
+      if (enabled !== null) patch.raidEnabled = enabled;
+      if (threshold !== null) patch.raidJoinThreshold = threshold;
+      if (windowSeconds !== null) patch.raidWindowSeconds = windowSeconds;
+      if (durationMinutes !== null) patch.raidDurationMinutes = durationMinutes;
+      if (autoKick !== null) patch.raidAutoKickNewAccounts = autoKick;
+      if (spam !== null) patch.raidSpamEnabled = spam;
+      const settings = saveSettings(interaction.guildId, patch);
+
+      let releaseNote = '';
+      if (release) {
+        const wasActive = await raid.endRaidMode(interaction.guild, '管理者による手動解除');
+        releaseNote = wasActive ? '\n嵐モードを解除しました。' : '\n嵐モードは発動していませんでした。';
+      }
+
+      await interaction.reply({
+        ephemeral: true,
+        content:
+          `嵐対策の設定です。\n` +
+          `・嵐対策: ${settings.raidEnabled ? 'ON' : 'OFF'}\n` +
+          `・参加ラッシュ検知: ${settings.raidWindowSeconds}秒以内に${settings.raidJoinThreshold}人で嵐モード（${settings.raidDurationMinutes}分）\n` +
+          `・新規アカウント自動キック: ${settings.raidAutoKickNewAccounts ? 'ON' : 'OFF'}（作成${settings.minAccountAgeDays}日未満が対象）\n` +
+          `・スパム対策: ${settings.raidSpamEnabled ? 'ON' : 'OFF'}（${settings.spamWindowSeconds}秒に${settings.spamMessageLimit}通／メンション${settings.spamMentionLimit}回で削除＋${settings.spamTimeoutMinutes}分タイムアウト）\n` +
+          `・現在の状態: ${isRaidActive(interaction.guildId) ? `🚨 嵐モード中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}` +
+          releaseNote,
       });
       return;
     }
@@ -147,6 +233,14 @@ client.on('interactionCreate', async (interaction) => {
 
     // ---- ボタン: Web認証ページへのリンク提示 ----
     if (interaction.isButton() && interaction.customId === 'auth_start') {
+      // 嵐モード中は自動承認（認証ロール付与）を一時停止
+      if (isRaidActive(interaction.guildId)) {
+        await interaction.reply({
+          ephemeral: true,
+          content: `🚨 現在、嵐対策のため認証を一時停止しています。約${raidRemainingMinutes(interaction.guildId)}分後に再度お試しください。`,
+        });
+        return;
+      }
       const url = authPageUrl();
       if (!url) {
         await interaction.reply({
@@ -198,6 +292,11 @@ client.on('interactionCreate', async (interaction) => {
       };
 
       if (!settings.roleId) return fail('認証ロールが未設定です。管理者に /認証設定 を依頼してください');
+
+      // 嵐モード中は自動承認（認証ロール付与）を一時停止
+      if (isRaidActive(interaction.guildId)) {
+        return fail(`嵐対策のため認証を一時停止しています。約${raidRemainingMinutes(interaction.guildId)}分後に再度お試しください`);
+      }
 
       const result = verifyCode(code, AUTH_SECRET);
       if (!result.ok) return fail(result.reason);
