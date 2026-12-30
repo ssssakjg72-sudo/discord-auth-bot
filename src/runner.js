@@ -63,7 +63,7 @@ function runnerPageHtml() {
 <div class="wrap">
   <div class="card" id="loginCard">
     <h1>▶️ コードランナー（オーナー専用）</h1>
-    <p class="muted">JavaScriptファイル（.js）をアップロードして、このサーバー上で起動・停止できます。<br>
+    <p class="muted">JavaScript（.js）/ Python（.py）/ HTML（.html）ファイルをアップロードして、このサーバー上で起動・停止できます。WebアプリやHTMLはURLで開けて、選べば公開もできます。<br>
     使えるのはBotオーナーだけです。Discord公式の認証画面でオーナー本人確認をしてから使えます（セッションは30分）。</p>
     <p><a class="btn" id="login" href="#">Discordでログイン（オーナーのみ）</a></p>
     <p id="msg"></p>
@@ -86,13 +86,14 @@ function runnerPageHtml() {
     <div class="card">
       <h2>📁 コードファイルをアップロード</h2>
       <div class="alert">⚠️ アップロードしたコードは別プロセスで実行されます。Botのトークン等の秘密情報は渡されず、作業フォルダも分離され、ファイル削除や子プロセス実行などの危険な操作はブロックされます。実行時間・メモリにも上限があり、自動停止します。<br>
-      ただしネットワーク通信までは制限できません。<strong>信頼できる自分のコードだけ</strong>をアップロードしてください。</div>
-      <label for="file">JavaScriptファイル（.js・256KBまで）</label>
-      <input type="file" id="file" accept=".js,text/javascript">
+      ただしネットワーク通信までは制限できません。<strong>信頼できる自分のコードだけ</strong>をアップロードしてください。<br>
+      Webアプリは環境変数 <strong>PORT</strong>（HOST=127.0.0.1）で待ち受けてください（JS: process.env.PORT、Python: os.getenv("PORT")）。起動すると「Webで開く」ボタンが出ます。<strong>公開は既定OFF</strong>で、「公開する」を押したときだけ誰でも見られる公開URLが有効になります。個人情報や管理機能を含むものは公開しないでください。</div>
+      <label for="file">コードファイル（.js / .py / .html・256KBまで）</label>
+      <input type="file" id="file" accept=".js,.py,.html,.htm,text/javascript,text/x-python,text/html">
       <p class="muted">またはコードを貼り付け:</p>
       <label for="pasteName">ファイル名</label>
-      <input type="text" id="pasteName" placeholder="例: my-bot.js" autocomplete="off">
-      <label for="pasteCode">コード（CommonJS形式。require('discord.js') 等のライブラリは使えます）</label>
+      <input type="text" id="pasteName" placeholder="例: my-bot.js / app.py / page.html" autocomplete="off">
+      <label for="pasteCode">コード（JSはCommonJS形式。require('discord.js') 等のライブラリは使えます。Pythonは標準ライブラリのみ）</label>
       <textarea id="pasteCode" placeholder="console.log('hello');"></textarea>
       <p><button id="upload">アップロード</button></p>
       <p id="msg2"></p>
@@ -256,7 +257,10 @@ function runnerPageHtml() {
       '保存 ' + scriptsData.scripts.length + '/' + limits.maxScripts + '件 ／ 起動中 '
       + scriptsData.runningCount + '/' + limits.maxRunning + '件 ／ 自動停止まで最大'
       + limits.maxRuntimeMinutes + '分 ／ メモリ上限' + limits.memoryMb + 'MB'
-      + (limits.permissionModel ? ' ／ 権限モデル有効' : ' ／ ⚠️このNodeでは権限モデルが使えません');
+      + (limits.permissionModel ? ' ／ 権限モデル有効' : ' ／ ⚠️このNodeでは権限モデルが使えません')
+      + (limits.pythonAvailable
+        ? ' ／ Python ' + limits.pythonVersion + ' 利用可'
+        : ' ／ ⚠️この環境ではPython（python3）が見つかりません');
     var list = document.getElementById('list');
     if (!scriptsData.scripts.length) {
       list.innerHTML = '<p class="muted">まだファイルがありません。上のフォームからアップロードしてください。</p>';
@@ -266,15 +270,36 @@ function runnerPageHtml() {
       var badge = s.running
         ? '<span class="badge on">起動中</span>'
         : '<span class="badge">停止中</span>';
+      var typeLabel = s.type === 'python' ? 'Python' : (s.type === 'html' ? 'HTML' : 'JavaScript');
+      var publicBadge = s.public
+        ? ' <span class="badge" style="background:#b25e09">🌐 公開中</span>'
+        : ' <span class="badge">非公開</span>';
+      var urls = '';
+      if (s.running && s.appUrl) {
+        urls += '<div class="type">オーナー用URL: <a href="' + esc(s.appUrl) + '" target="_blank" rel="noopener">'
+          + esc(location.origin + s.appUrl) + '</a></div>';
+      }
+      if (s.public && s.publicUrl) {
+        urls += '<div class="type">公開URL（誰でも見られます）: <a href="' + esc(s.publicUrl)
+          + '" target="_blank" rel="noopener">' + esc(location.origin + s.publicUrl) + '</a> '
+          + '<button class="sub" data-copy="' + esc(location.origin + s.publicUrl) + '">コピー</button></div>';
+      }
       var sub = Math.max(1, Math.round(s.size / 1024)) + 'KB ／ '
         + new Date(s.uploadedAt).toLocaleString('ja-JP')
         + (s.running && s.startedAt ? ' ／ 起動: ' + new Date(s.startedAt).toLocaleTimeString('ja-JP') : '')
         + (!s.running && s.lastExit ? ' ／ ' + s.lastExit.reason : '');
       return '<div class="entry"><div class="meta"><strong>' + esc(s.name) + '</strong> ' + badge
-        + '<div class="type">' + esc(sub) + '</div></div>'
+        + ' <span class="badge">' + esc(typeLabel) + '</span>' + publicBadge
+        + '<div class="type">' + esc(sub) + '</div>' + urls + '</div>'
         + (s.running
           ? '<button class="danger" data-stop="' + esc(s.id) + '">停止</button>'
           : '<button class="start" data-run="' + esc(s.id) + '">起動</button>')
+        + (s.running && s.appUrl
+          ? '<a class="btn sub" href="' + esc(s.appUrl) + '" target="_blank" rel="noopener">Webで開く</a>'
+          : '')
+        + (s.public
+          ? '<button class="sub" data-unpublish="' + esc(s.id) + '">公開を止める</button>'
+          : '<button class="sub" data-publish="' + esc(s.id) + '">公開する</button>')
         + '<button class="sub" data-log="' + esc(s.id) + '">ログ</button>'
         + (s.running ? '' : '<button class="danger" data-del="' + esc(s.id) + '">削除</button>')
         + '</div>';
@@ -288,6 +313,26 @@ function runnerPageHtml() {
     list.querySelectorAll('[data-del]').forEach(function (btn) {
       btn.onclick = function () {
         if (confirm('このファイルを削除しますか？')) scriptAction('delete', btn.getAttribute('data-del'));
+      };
+    });
+    list.querySelectorAll('[data-publish]').forEach(function (btn) {
+      btn.onclick = function () {
+        if (confirm('このWebアプリ/HTMLを公開しますか？\\n公開URLを知っている人は誰でも（認証なしで）見られるようになります。個人情報や管理機能を含むものは公開しないでください。')) {
+          scriptAction('publish', btn.getAttribute('data-publish'), { public: true });
+        }
+      };
+    });
+    list.querySelectorAll('[data-unpublish]').forEach(function (btn) {
+      btn.onclick = function () { scriptAction('publish', btn.getAttribute('data-unpublish'), { public: false }); };
+    });
+    list.querySelectorAll('[data-copy]').forEach(function (btn) {
+      btn.onclick = function () {
+        var text = btn.getAttribute('data-copy');
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(text).then(function () { show(msg2, '公開URLをコピーしました', true); });
+        } else {
+          show(msg2, text, true);
+        }
       };
     });
     list.querySelectorAll('[data-log]').forEach(function (btn) {
@@ -326,10 +371,10 @@ function runnerPageHtml() {
   }
   document.getElementById('reload').onclick = function () { loadScripts(); loadStatus(); };
 
-  function scriptAction(action, id) {
+  function scriptAction(action, id, extra) {
     api('/api/admin/scripts/' + action, {
       method: 'POST',
-      body: JSON.stringify({ id: id }),
+      body: JSON.stringify(Object.assign({ id: id }, extra || {})),
     }).then(function (r) {
       if (!r.data.ok) { show(msg2, r.data.error || '実行できませんでした', false); return; }
       selectedId = id;
@@ -357,11 +402,11 @@ function runnerPageHtml() {
         renderScripts();
         fileInput.value = '';
         document.getElementById('pasteCode').value = '';
-        show(msg2, '✅ アップロードしました。「起動」ボタンで実行できます。', true);
+        show(msg2, '✅ アップロードしました。「起動」ボタンで実行できます。Webアプリ/HTMLは起動後に「Webで開く」から開けます（公開は既定OFF）。', true);
       }).catch(function () { btn.disabled = false; show(msg2, '通信エラー', false); });
     }
     if (file) {
-      if (!/\\.js$/i.test(file.name)) { show(msg2, 'JavaScriptファイル（.js）だけアップロードできます', false); return; }
+      if (!/\\.(js|py|html?)$/i.test(file.name)) { show(msg2, 'JavaScript（.js）/ Python（.py）/ HTML（.html）ファイルだけアップロードできます', false); return; }
       if (file.size > 256 * 1024) { show(msg2, 'ファイルが大きすぎます（上限256KB）', false); return; }
       file.text().then(function (text) { send(file.name, text); })
         .catch(function () { show(msg2, 'ファイルを読めませんでした', false); });

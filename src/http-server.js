@@ -11,6 +11,8 @@ const { handleAdminRoute } = require('./admin');
  * - GET  /auth      : Web認証ページ（Discord公式OAuth → 認証コード表示）
  * - POST /api/issue : アクセストークンをサーバー側で検証して認証コードを発行
  * - GET  /admin ほか: オーナー専用管理ページ（サイトから /計 の追加稼働。src/admin.js）
+ * - GET  /runner/app/<id>/ : 起動中Webアプリ/HTML（オーナーのみ）
+ * - GET  /app/<id>/        : 公開ONにしたWebアプリ/HTMLの公開URL（認証なし）
  *
  * コード発行をサーバー側で行うので、AUTH_SECRET をWebページに埋め込む必要はない。
  * 別の静的Web認証ページから使う場合は、そのページから POST /api/issue に
@@ -195,6 +197,8 @@ function startHttpServer({ onError, client, sendLog } = {}) {
     // 管理ページとコードランナー専用ページ（/runner・オーナー専用）。
     // CORSは付けない（同一オリジンのみ）。
     if (url.pathname === '/admin' || url.pathname === '/runner'
+      || url.pathname.startsWith('/runner/app/')
+      || url.pathname.startsWith('/app/')
       || url.pathname.startsWith('/api/admin/')) {
       const handled = await handleAdminRoute(req, res, url, { client, sendLog, onError });
       if (handled) return undefined;

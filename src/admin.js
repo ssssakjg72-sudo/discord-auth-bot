@@ -24,9 +24,14 @@
  *                              直近エラーの詳細はオーナーのみ）
  * - GET  /runner             : コードファイル起動の専用ページ（オーナー専用。
  *                              Discord公式OAuthでオーナーID一致時のみ利用可）
- * - GET  /api/admin/scripts  : アップロード済みJSファイル一覧・ログ（オーナー専用）
- * - POST /api/admin/scripts/upload|run|stop|delete : JSファイルの追加・起動・停止・削除
- *                              （オーナー専用。src/scripts.js の安全対策付き）
+ * - GET  /api/admin/scripts  : アップロード済みファイル一覧・ログ（オーナー専用）
+ * - POST /api/admin/scripts/upload|run|stop|delete|publish
+ *                            : JS/Python/HTMLファイルの追加・起動・停止・削除・公開切替
+ *                              （オーナー専用。src/scripts.js の安全対策付き。
+ *                              公開は既定OFFで、明示的にONにした場合だけ公開URLで見られる）
+ * - GET  /runner/app/<id>/   : 起動中Webアプリ/HTMLをオーナーだけが開けるURL
+ * - GET  /app/<id>/          : 公開ONのWebアプリ/HTMLの公開URL（認証なし。
+ *                              非公開・停止中は404。レート制限・CSP sandbox付き）
  *
  * Botの参加サーバー一覧（全サーバー）はオーナー専用。サーバー管理者には
  * 画面にもAPI応答（stateの ownerGuilds）にも出さない。
@@ -1002,9 +1007,10 @@ async function handleScriptAction(req, res, action) {
 
   let result;
   if (action === 'upload') result = scriptsRunner.uploadScript(parsed.name, parsed.content);
-  else if (action === 'run') result = scriptsRunner.runScript(parsed.id);
+  else if (action === 'run') result = await scriptsRunner.runScript(parsed.id);
   else if (action === 'stop') result = scriptsRunner.stopScript(parsed.id);
   else if (action === 'delete') result = scriptsRunner.deleteScript(parsed.id);
+  else if (action === 'publish') result = await scriptsRunner.setPublic(parsed.id, parsed.public);
   else return sendAdminJson(res, 404, { ok: false, error: 'not found' });
 
   if (!result.ok) return sendAdminJson(res, 400, result);
@@ -2016,10 +2022,40 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       handleScriptsList(req, res);
       return true;
     }
-    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|run|stop|delete)$/);
+    const scriptAction = url.pathname.match(/^\/api\/admin\/scripts\/(upload|run|stop|delete|publish)$/);
     if (scriptAction && req.method === 'POST') {
       await handleScriptAction(req, res, scriptAction[1]);
       return true;
+    }
+    // 起動中Webアプリ/HTML: オーナー用（要オーナー認証）と公開用（公開ON時のみ）
+    const ownerApp = url.pathname.match(/^\/runner\/app\/([a-f0-9]{16})(\/.*)?$/);
+    if (ownerApp) {
+      const session = currentSession(req);
+      if (!session || !isOwnerId(session.uid)) {
+        res.writeHead(401, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end('<!doctype html><html lang="ja"><head><meta charset="utf-8">'
+          + '<meta name="viewport" content="width=device-width, initial-scale=1">'
+          + '<title>オーナー専用</title></head>'
+          + '<body style="font-family:system-ui,sans-serif;background:#1e1f22;color:#f2f3f5;padding:24px">'
+          + '<h1 style="font-size:20px">オーナー専用ページです</h1>'
+          + '<p><a href="/runner" style="color:#00a8fc">/runner</a> でオーナーログインしてから開いてください。</p>'
+          + '</body></html>');
+        return true;
+      }
+      return scriptsRunner.handleAppRequest(
+        req, res, ownerApp[1], ownerApp[2] || '/', url.search, 'owner',
+      );
+    }
+    const publicApp = url.pathname.match(/^\/app\/([a-f0-9]{16})(\/.*)?$/);
+    if (publicApp) {
+      return scriptsRunner.handleAppRequest(
+        req, res, publicApp[1], publicApp[2] || '/', url.search, 'public',
+      );
     }
     return false;
   } catch (err) {
