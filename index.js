@@ -5,7 +5,10 @@
  *
  * 流れ:
  *   1. 管理者が /認証設定 でロール・ログチャンネル・しきい値を設定
- *   2. 管理者が /認証パネル で認証ボタン付きEmbedを投稿
+ *      （ロールは一度指定すれば保存され以後は指定不要。未指定なら
+ *        「認証済み」ロールを自動作成して保存する。AUTH_ROLE_ID でも既定指定可。
+ *        設定済みロールが削除されていたら自動で作り直す。src/auth-role.js）
+ *   2. 管理者が /認証パネル で認証ボタン付きEmbedを投稿（ロール未設定でも自動セットアップ）
  *   3. メンバーが「Web認証ページを開く」→ Discord公式OAuthで本人確認 → 認証コード取得
  *   4. メンバーが「認証コードを入力」→ コード照合 → ロール付与
  *
@@ -62,6 +65,7 @@ const {
 const { verifyCode, accountAgeDays, accountCreatedAt } = require('./src/auth-code');
 const { randomUUID } = require('crypto');
 const { getSettings, saveSettings, OWNER_ID, isOwnerId } = require('./src/settings');
+const { ensureAuthRole, authRoleActionNote } = require('./src/auth-role');
 const { startHttpServer } = require('./src/http-server');
 const { createRaidProtection, isRaidActive, raidRemainingMinutes } = require('./src/raid');
 const {
@@ -104,7 +108,12 @@ const commands = [
     .setName('認証設定')
     .setDescription('認証ロール・ログチャンネル・サブ垢対策のしきい値を設定します（管理者のみ）')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
-    .addRoleOption((o) => o.setName('ロール').setDescription('認証後に付与するロール').setRequired(true))
+    .addRoleOption((o) =>
+      o
+        .setName('ロール')
+        .setDescription('認証後に付与するロール（任意。一度指定すれば保存され以後は指定不要。未指定なら自動作成）')
+        .setRequired(false),
+    )
     .addChannelOption((o) => o.setName('ログチャンネル').setDescription('認証ログを送る管理用チャンネル').setRequired(false))
     .addIntegerOption((o) =>
       o.setName('作成日しきい値').setDescription('アカウント作成から何日以上で認証OKにするか（既定7日）').setMinValue(0).setMaxValue(365).setRequired(false),
@@ -476,15 +485,35 @@ client.on('interactionCreate', async (interaction) => {
       const role = interaction.options.getRole('ロール');
       const logChannel = interaction.options.getChannel('ログチャンネル');
       const minDays = interaction.options.getInteger('作成日しきい値');
-      const patch = { roleId: role.id };
+      if (role && (role.id === interaction.guildId || role.managed)) {
+        await interaction.reply({
+          ephemeral: true,
+          content: '❌ @everyone やBot・連携サービス専用ロールは認証ロールに指定できません。指定しなければ「認証済み」ロールを自動作成します。',
+        });
+        return;
+      }
+      await interaction.deferReply({ ephemeral: true });
+      const patch = {};
       if (logChannel) patch.logChannelId = logChannel.id;
       if (minDays !== null) patch.minAccountAgeDays = minDays;
-      const settings = saveSettings(interaction.guildId, patch);
-      await interaction.reply({
-        ephemeral: true,
+      if (role) {
+        // 一度指定すれば保存され、以後は指定不要で自動付与される。
+        patch.roleId = role.id;
+        patch.roleName = role.name;
+        patch.roleAutoCreated = false;
+      }
+      let settings = saveSettings(interaction.guildId, patch);
+      let roleNote = role ? '認証ロールを保存しました。以後は指定不要です。' : '';
+      if (!role) {
+        // 未指定: 保存済み／AUTH_ROLE_ID のロールを使い、無ければ自動作成・削除済みなら作り直す。
+        const ensured = await ensureAuthRole(interaction.guild);
+        settings = ensured.settings;
+        roleNote = authRoleActionNote(ensured) || '保存済みの認証ロールをそのまま使います（指定不要）。';
+      }
+      await interaction.editReply({
         content:
           `設定しました。\n` +
-          `・認証ロール: <@&${settings.roleId}>\n` +
+          `・認証ロール: <@&${settings.roleId}>（${roleNote}）\n` +
           `・ログチャンネル: ${settings.logChannelId ? `<#${settings.logChannelId}>` : '未設定'}\n` +
           `・作成日しきい値: ${settings.minAccountAgeDays}日\n\n` +
           `次に認証用チャンネルで /認証パネル を実行してください。`,
@@ -727,7 +756,7 @@ client.on('interactionCreate', async (interaction) => {
         content:
           `✅ オーナーとして認識しています。\n` +
           `・オーナーID: ${OWNER_ID}\n` +
-          `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定'}\n` +
+          `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定（/認証パネル 実行時に「認証済み」を自動作成）'}\n` +
           `・${logNote}\n` +
           `・嵐モード: ${isRaidActive(interaction.guildId) ? `発動中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}\n` +
           `・/計 追加データ: 合計${getKeiEntries(settings).length}件（引数なしの /計 で一覧）\n` +
@@ -739,11 +768,10 @@ client.on('interactionCreate', async (interaction) => {
     // ---- /認証パネル ----
     if (interaction.isChatInputCommand() && interaction.commandName === '認証パネル') {
       if (await denyIfCannotManage(interaction)) return;
-      const settings = getSettings(interaction.guildId);
-      if (!settings.roleId) {
-        await interaction.reply({ ephemeral: true, content: '先に /認証設定 で認証ロールを設定してください。' });
-        return;
-      }
+      await interaction.deferReply({ ephemeral: true });
+      // ロール未設定なら「認証済み」を自動作成、削除済みなら作り直してからパネルを置く。
+      const ensured = await ensureAuthRole(interaction.guild);
+      const settings = ensured.settings;
       const embed = new EmbedBuilder()
         .setTitle('🔐 アカウント認証')
         .setDescription(
@@ -761,7 +789,12 @@ client.on('interactionCreate', async (interaction) => {
         new ButtonBuilder().setCustomId('auth_code').setLabel('認証コードを入力').setStyle(ButtonStyle.Success),
       );
       await interaction.channel.send({ embeds: [embed], components: [row] });
-      await interaction.reply({ ephemeral: true, content: '認証パネルを投稿しました。' });
+      const roleNote = authRoleActionNote(ensured);
+      await interaction.editReply({
+        content:
+          `認証パネルを投稿しました。付与ロール: <@&${ensured.role.id}>` +
+          (roleNote ? `\n${roleNote}` : '（保存済みロールを使用。指定不要です）'),
+      });
       return;
     }
 
@@ -810,7 +843,7 @@ client.on('interactionCreate', async (interaction) => {
 
     // ---- モーダル送信: コード照合してロール付与 ----
     if (interaction.isModalSubmit() && interaction.customId === 'auth_code_modal') {
-      const settings = getSettings(interaction.guildId);
+      let settings = getSettings(interaction.guildId);
       const code = interaction.fields.getTextInputValue('code');
       const fail = async (reason) => {
         await interaction.reply({ ephemeral: true, content: `❌ 認証できませんでした: ${reason}` });
@@ -828,7 +861,7 @@ client.on('interactionCreate', async (interaction) => {
       if (!isOwnerId(interaction.user.id) && hasKeiEntry(settings, 'block_user', interaction.user.id)) {
         return fail('このアカウントは認証対象外です');
       }
-      if (!settings.roleId) return fail('認証ロールが未設定です。管理者に /認証設定 を依頼してください');
+      // 認証ロール未設定でもここでは止めない。コード照合後に自動作成／作り直しする。
 
       // 嵐モード中は自動承認（認証ロール付与）を一時停止（オーナーは対象外）
       if (!isOwnerId(interaction.user.id) && isRaidActive(interaction.guildId)) {
@@ -852,6 +885,23 @@ client.on('interactionCreate', async (interaction) => {
       if (!isOwnerId(interaction.user.id) && ageDays < settings.minAccountAgeDays) {
         return fail(
           `アカウント作成から${settings.minAccountAgeDays}日以上たってから認証してください（作成日: ${accountCreatedAt(interaction.user.id).toLocaleDateString('ja-JP')}）`,
+        );
+      }
+
+      // 保存済みロールをそのまま使い、未設定なら自動作成、削除済みなら作り直す。
+      // （毎回ロールを指定する必要はない）
+      let ensuredRole;
+      try {
+        ensuredRole = await ensureAuthRole(interaction.guild);
+        settings = ensuredRole.settings;
+      } catch (err) {
+        const errorId = await reportError('認証ロール自動セットアップ', err, {
+          guild: interaction.guild,
+          settings,
+          details: interactionDetails(interaction),
+        });
+        return fail(
+          `認証ロールを用意できませんでした。Botに「ロールの管理」権限があるか、管理者に確認してください（エラーID: ${errorId}）`,
         );
       }
 
