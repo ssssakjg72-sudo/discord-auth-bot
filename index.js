@@ -67,6 +67,7 @@ const { randomUUID } = require('crypto');
 const { getSettings, saveSettings, OWNER_ID, isOwnerId } = require('./src/settings');
 const { ensureAuthRole, authRoleActionNote } = require('./src/auth-role');
 const { startHttpServer } = require('./src/http-server');
+const stats = require('./src/stats');
 const {
   getMaintenance, setMaintenance, isStopped, maintenanceMessage,
 } = require('./src/maintenance');
@@ -304,6 +305,8 @@ function errorSummary(err) {
 async function reportError(context, err, { guild = null, settings = null, details = null } = {}) {
   const errorId = randomUUID().slice(0, 8);
   console.error(`[エラーID:${errorId}] ${context}:`, err);
+  // 管理ページの稼働状況表示用に件数と発生箇所だけ記録する
+  stats.recordError(context, errorId);
 
   if (guild) {
     try {
@@ -470,6 +473,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 client.once('ready', async () => {
+  stats.markReady();
   console.log(`ログイン完了: ${client.user.tag}（参加サーバー: ${client.guilds.cache.size}件）`);
   // 参加中の全サーバーへギルドコマンドを即時登録（コマンドが出ない問題の対策）
   await registerCommandsEverywhere().catch((err) => console.error('コマンド登録エラー:', err));
@@ -907,6 +911,7 @@ client.on('interactionCreate', async (interaction) => {
       let settings = getSettings(interaction.guildId);
       const code = interaction.fields.getTextInputValue('code');
       const fail = async (reason) => {
+        stats.recordAuthFailure();
         await interaction.reply({ ephemeral: true, content: `❌ 認証できませんでした: ${reason}` });
         await sendLog(
           interaction.guild,
@@ -986,6 +991,7 @@ client.on('interactionCreate', async (interaction) => {
         );
       }
       usedNonces.add(payload.nonce);
+      stats.recordAuthSuccess();
 
       // /計 で追加された認証追加ロールも全部付与する（失敗分は管理ログへ）。
       const failedExtraRoles = await kei.grantExtraRoles(member, settings);

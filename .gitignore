@@ -1,3 +1,6 @@
 node_modules/
 .env
 data/settings.json
+data/stats.json
+data/maintenance.json
+data/scripts/
