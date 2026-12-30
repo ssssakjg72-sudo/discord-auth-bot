@@ -25,7 +25,9 @@
  *   - 管理コマンドは管理者権限がなくても実行でき、/オーナー確認 はオーナー専用
  *   - /計（オーナー専用）: 既存設定の上書きではなく、ルール・対象を
  *     リストへ追加して、その追加分もそのまま稼働させる（src/kei.js）。
- *     引数なしでは追加済みデータの一覧と合計（計）を表示する
+ *     引数なしでは追加済みデータの一覧と合計（計）を表示する。
+ *     同じ追加はサイトの管理ページ /admin からもできる（src/admin.js。
+ *     Discord公式OAuthでオーナー本人確認した場合のみ）
  *
  * エラー時:
  *   - ユーザーには汎用メッセージ＋エラーIDを表示し、詳細（発生箇所・ユーザー・
@@ -822,6 +824,8 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 startHttpServer({
+  client,
+  sendLog,
   onError: async (context, err) => {
     let guild = null;
     if (GUILD_ID) {
