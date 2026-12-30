@@ -10,8 +10,8 @@
   "name": "discord-auth-bot",
   "scripts": {
     "check": "node --check index.js && node --check src/auth-code.js && node --check src/auth-role.js && node --check src/settings.js && node --check src/http-server.js && node --check src/raid.js && node --check src/kei.js && node --check src/admin.js && node --check src/features.js && node --check src/message-log.js && node --check src/maintenance.js && node --check src/stats.js && node --check src/scripts.js && node --check src/runner.js",
-    "start": "node index.js"
+    "start": "node --max-old-space-size=256 index.js"
   },
   "type": "commonjs",
-  "version": "1.19.0"
+  "version": "1.20.0"
 }

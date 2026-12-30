@@ -61,6 +61,7 @@ const {
   REST,
   Routes,
   Partials,
+  Options,
 } = require('discord.js');
 const { verifyCode, accountAgeDays, accountCreatedAt } = require('./src/auth-code');
 const { randomUUID } = require('crypto');
@@ -224,13 +225,14 @@ async function registerCommandsEverywhere() {
     console.warn('参加サーバーがまだないためコマンド登録を保留します。招待され次第、即時登録します。');
     return;
   }
-  for (const guild of guilds) {
+  // サーバーごとに並行登録して起動を速くする
+  await Promise.all(guilds.map(async (guild) => {
     try {
       await registerCommandsForGuild(guild.id, guild.name);
     } catch (err) {
       console.error(`コマンド登録失敗: guild=${guild.id}`, err);
     }
-  }
+  }));
 }
 
 function authPageUrl() {
@@ -251,22 +253,24 @@ async function sendLog(guild, settings, embed) {
   ].filter((id, index, list) => id && list.indexOf(id) === index);
   if (channelIds.length === 0) return false;
 
-  let sentAny = false;
-  for (const channelId of channelIds) {
+  // チャンネルはキャッシュ優先（毎回のAPI取得を避ける）。複数宛先は並行送信。
+  const results = await Promise.all(channelIds.map(async (channelId) => {
     try {
-      const channel = await guild.channels.fetch(channelId);
+      const channel = guild.channels.cache.get(channelId)
+        || await guild.channels.fetch(channelId);
       if (!channel || !channel.isTextBased()) {
         console.warn(`管理ログの送信先がテキストチャンネルではありません: guild=${guild.id} channel=${channelId}`);
-        continue;
+        return false;
       }
       await channel.send({ embeds: [embed] });
-      sentAny = true;
+      return true;
     } catch (err) {
       // ログ送信自体の失敗は管理ログへ出せないため、コンソール（Render Logs）に詳細を残す。
       console.error(`管理ログの送信に失敗: guild=${guild.id} channel=${channelId}`, err);
+      return false;
     }
-  }
-  return sentAny;
+  }));
+  return results.some(Boolean);
 }
 
 function truncate(text, maxLength) {
@@ -391,7 +395,35 @@ const client = new Client({
   // キャッシュにないメッセージの削除・編集もイベントを受け取るため。
   // 内容が取得できない場合はその旨を記録する。
   partials: [Partials.Message, Partials.Channel],
+  // Render無料枠でも安定するようキャッシュに上限を付ける。
+  // メッセージは削除・編集ログ用に直近分だけ保持し、
+  // 使わないプレゼンス／リアクション利用者等のキャッシュは持たない。
+  makeCache: Options.cacheWithLimits({
+    ...Options.DefaultMakeCacheSettings,
+    MessageManager: 200,
+    GuildMemberManager: 500,
+    UserManager: 500,
+    PresenceManager: 0,
+    ReactionManager: 0,
+    GuildBanManager: 0,
+    GuildInviteManager: 0,
+    GuildScheduledEventManager: 0,
+    ThreadManager: 50,
+    StageInstanceManager: 0,
+    VoiceStateManager: 0,
+  }),
+  // 不要なイベントの内部処理を止めてCPUを抑える
+  sweepers: {
+    ...Options.DefaultSweeperSettings,
+    messages: { interval: 3600, lifetime: 3600 },
+  },
 });
+
+const FEATURE_COMMAND_NAMES = new Set([
+  'ヘルプ', 'サーバー情報', 'ユーザー情報', 'お知らせ', '投票',
+  '抽選', 'リマインダー', 'レベル', 'ランク', 'ウェルカム設定',
+]);
+const LEVEL_COMMAND_NAMES = new Set(['レベル', 'ランク']);
 
 const raid = createRaidProtection({ sendLog, reportError });
 const kei = createKeiRuntime({ sendLog, reportError });
@@ -493,9 +525,8 @@ client.on('interactionCreate', async (interaction) => {
     // 認証・管理系（/計 /認証設定 /認証パネル /嵐対策設定 /削除ログ等）と
     // オーナーは常時稼働。
     if (interaction.isChatInputCommand() && !isOwnerId(interaction.user.id)) {
-      const featureNames = ['ヘルプ', 'サーバー情報', 'ユーザー情報', 'お知らせ', '投票', '抽選', 'リマインダー', 'レベル', 'ランク', 'ウェルカム設定'];
-      const stoppedHere = (isStopped('features') && featureNames.includes(interaction.commandName))
-        || (isStopped('level') && ['レベル', 'ランク'].includes(interaction.commandName));
+      const stoppedHere = (isStopped('features') && FEATURE_COMMAND_NAMES.has(interaction.commandName))
+        || (isStopped('level') && LEVEL_COMMAND_NAMES.has(interaction.commandName));
       if (stoppedHere) {
         await interaction.reply({ ephemeral: true, content: maintenanceMessage() });
         return;
