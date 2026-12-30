@@ -23,6 +23,9 @@
  * オーナー（環境変数 OWNER_ID、既定値は settings.js 参照）:
  *   - 嵐対策・スパム対策・サブ垢チェックの対象外（嵐モード中の認証停止も受けない）
  *   - 管理コマンドは管理者権限がなくても実行でき、/オーナー確認 はオーナー専用
+ *   - /計（オーナー専用）: 既存設定の上書きではなく、ルール・対象を
+ *     リストへ追加して、その追加分もそのまま稼働させる（src/kei.js）。
+ *     引数なしでは追加済みデータの一覧と合計（計）を表示する
  *
  * エラー時:
  *   - ユーザーには汎用メッセージ＋エラーIDを表示し、詳細（発生箇所・ユーザー・
@@ -54,6 +57,18 @@ const { randomUUID } = require('crypto');
 const { getSettings, saveSettings, OWNER_ID, isOwnerId } = require('./src/settings');
 const { startHttpServer } = require('./src/http-server');
 const { createRaidProtection, isRaidActive, raidRemainingMinutes } = require('./src/raid');
+const {
+  KEI_TYPES,
+  keiTypeByValue,
+  parseKeiEntry,
+  getKeiEntries,
+  hasKeiEntry,
+  addKeiEntry,
+  removeKeiEntry,
+  formatKeiEntry,
+  keiCounts,
+  createKeiRuntime,
+} = require('./src/kei');
 
 const { BOT_TOKEN, CLIENT_ID, GUILD_ID, AUTH_SECRET } = process.env;
 if (!BOT_TOKEN || !CLIENT_ID || !AUTH_SECRET) {
@@ -102,6 +117,30 @@ const commands = [
       o.setName('嵐モード解除').setDescription('ONにすると発動中の嵐モードを今すぐ解除します').setRequired(false),
     ),
   new SlashCommandBuilder()
+    .setName('計')
+    .setDescription('データを追加して稼働させます。引数なしで追加済み一覧と合計を表示（オーナー専用）')
+    .addStringOption((o) =>
+      o
+        .setName('種類')
+        .setDescription('追加するデータの種類')
+        .setRequired(false)
+        .addChoices(...KEI_TYPES.map((type) => ({ name: type.name, value: type.value }))),
+    )
+    .addStringOption((o) =>
+      o.setName('値').setDescription('追加する値（言葉・ID・キーワード=>返信文など）').setRequired(false).setMaxLength(600),
+    )
+    .addStringOption((o) =>
+      o
+        .setName('操作')
+        .setDescription('既定は追加。間違えた追加データは削除で取り除けます')
+        .setRequired(false)
+        .addChoices(
+          { name: '追加して稼働', value: 'add' },
+          { name: '削除', value: 'remove' },
+          { name: '一覧と合計', value: 'list' },
+        ),
+    ),
+  new SlashCommandBuilder()
     .setName('オーナー確認')
     .setDescription('オーナー判定と現在の設定・ログ送信を確認します（オーナー専用）')
     .addBooleanOption((o) =>
@@ -128,23 +167,32 @@ function authPageUrl() {
 }
 
 async function sendLog(guild, settings, embed) {
-  if (!guild || !settings || !settings.logChannelId) return false;
-  try {
-    const channel = await guild.channels.fetch(settings.logChannelId);
-    if (!channel || !channel.isTextBased()) {
-      console.warn(`管理ログの送信先がテキストチャンネルではありません: guild=${guild.id} channel=${settings.logChannelId}`);
-      return false;
+  if (!guild || !settings) return false;
+  // メインのログチャンネル＋ /計 で追加されたログチャンネル全部へ送る。
+  const channelIds = [
+    settings.logChannelId,
+    ...getKeiEntries(settings)
+      .filter((entry) => entry.type === 'extra_log_channel' && entry.enabled !== false)
+      .map((entry) => entry.value),
+  ].filter((id, index, list) => id && list.indexOf(id) === index);
+  if (channelIds.length === 0) return false;
+
+  let sentAny = false;
+  for (const channelId of channelIds) {
+    try {
+      const channel = await guild.channels.fetch(channelId);
+      if (!channel || !channel.isTextBased()) {
+        console.warn(`管理ログの送信先がテキストチャンネルではありません: guild=${guild.id} channel=${channelId}`);
+        continue;
+      }
+      await channel.send({ embeds: [embed] });
+      sentAny = true;
+    } catch (err) {
+      // ログ送信自体の失敗は管理ログへ出せないため、コンソール（Render Logs）に詳細を残す。
+      console.error(`管理ログの送信に失敗: guild=${guild.id} channel=${channelId}`, err);
     }
-    await channel.send({ embeds: [embed] });
-    return true;
-  } catch (err) {
-    // ログ送信自体の失敗は管理ログへ出せないため、コンソール（Render Logs）に詳細を残す。
-    console.error(
-      `管理ログの送信に失敗: guild=${guild.id} channel=${settings.logChannelId}`,
-      err,
-    );
-    return false;
   }
+  return sentAny;
 }
 
 function truncate(text, maxLength) {
@@ -256,31 +304,48 @@ async function denyIfCannotManage(interaction) {
 }
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages],
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+    // /計 の禁止ワード・キーワード応答に必要。Developer Portalでも有効化すること（README参照）。
+    GatewayIntentBits.MessageContent,
+  ],
 });
 
 const raid = createRaidProtection({ sendLog, reportError });
+const kei = createKeiRuntime({ sendLog, reportError });
 
-// 嵐対策: 参加ラッシュ・新規アカウント検知
-client.on('guildMemberAdd', (member) => {
-  raid.handleMemberAdd(member).catch((err) =>
-    reportError('嵐対策（メンバー参加）', err, {
+// メンバー参加: まず /計 の追加データ（禁止ユーザー・参加時付与ロール）を稼働させ、
+// 禁止ユーザーでなければ嵐対策（参加ラッシュ・新規アカウント検知）へ進む。
+client.on('guildMemberAdd', async (member) => {
+  try {
+    const result = await kei.handleMemberAdd(member);
+    if (result && result.blocked) return;
+    await raid.handleMemberAdd(member);
+  } catch (err) {
+    await reportError('メンバー参加処理（/計・嵐対策）', err, {
       guild: member.guild,
       details: `参加ユーザー: <@${member.user.id}> (${member.user.tag} / ${member.user.id})`,
-    }),
-  );
+    }).catch((reportErr) => console.error('参加処理エラーの報告に失敗:', reportErr));
+  }
 });
 
-// 嵐対策: 連投・メンション連打検知
-client.on('messageCreate', (message) => {
-  raid.handleMessage(message).catch((err) =>
-    reportError('嵐対策（メッセージ／スパム検知）', err, {
+// メッセージ: まず /計 の追加データ（禁止ユーザー・禁止ワード・キーワード応答）を稼働させ、
+// 削除されなかったものだけ嵐対策（連投・メンション連打検知）へ進む。
+client.on('messageCreate', async (message) => {
+  try {
+    const deleted = await kei.handleMessage(message);
+    if (deleted) return;
+    await raid.handleMessage(message);
+  } catch (err) {
+    await reportError('メッセージ処理（/計・嵐対策）', err, {
       guild: message.guild,
       details:
         `ユーザー: <@${message.author.id}> (${message.author.tag} / ${message.author.id})\n` +
         `チャンネル: <#${message.channel.id}> (${message.channel.id})`,
-    }),
-  );
+    }).catch((reportErr) => console.error('メッセージ処理エラーの報告に失敗:', reportErr));
+  }
 });
 
 client.on('error', (err) => {
@@ -363,6 +428,173 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
+
+    // ---- /計（オーナー専用）: データを追加して稼働させる ----
+    if (interaction.isChatInputCommand() && interaction.commandName === '計') {
+      if (!isOwnerId(interaction.user.id)) {
+        await interaction.reply({ ephemeral: true, content: 'このコマンドはBotオーナー専用です。' });
+        return;
+      }
+      if (!interaction.guildId || !interaction.guild) {
+        await interaction.reply({ ephemeral: true, content: 'このコマンドはサーバー内でのみ実行できます。' });
+        return;
+      }
+
+      const operation = interaction.options.getString('操作') || 'add';
+      const typeValue = interaction.options.getString('種類');
+      const rawValue = interaction.options.getString('値');
+      const settings = getSettings(interaction.guildId);
+      const entries = getKeiEntries(settings);
+
+      // 引数なし（または一覧指定）: 追加済みデータの一覧と合計（計）を表示
+      if (operation === 'list' || (!typeValue && !rawValue)) {
+        const counts = keiCounts(entries);
+        const countLines = KEI_TYPES
+          .filter((type) => counts[type.value] > 0)
+          .map((type) => `・${type.name}: ${counts[type.value]}件`);
+        const shown = entries.slice(-30);
+        const listLines = shown.map((entry) => formatKeiEntry(entry));
+        const description = entries.length === 0
+          ? 'まだ追加データはありません。\n`/計 種類:禁止ワード追加 値:言葉` のように送ると、リストに追加されてそのまま稼働します。'
+          : [
+              `**合計（計）: ${entries.length}件**`,
+              ...countLines,
+              '',
+              entries.length > shown.length ? `直近${shown.length}件を表示しています（全${entries.length}件）。` : '追加済みデータ:',
+              ...listLines,
+            ].join('\n');
+        await interaction.reply({
+          ephemeral: true,
+          embeds: [
+            new EmbedBuilder()
+              .setTitle('🧮 /計 追加データ一覧')
+              .setColor(0x5865f2)
+              .setDescription(truncate(description, 4000))
+              .setTimestamp(),
+          ],
+        });
+        return;
+      }
+
+      if (!typeValue || !rawValue) {
+        await interaction.reply({
+          ephemeral: true,
+          content:
+            '追加するには「種類」と「値」の両方を指定してください。\n' +
+            '例: `/計 種類:禁止ワード追加 値:宣伝`\n' +
+            '例: `/計 種類:キーワード応答追加 値:おはよう=>おはよう！`\n' +
+            '引数なしで実行すると、追加済み一覧と合計が出ます。',
+        });
+        return;
+      }
+
+      const parsed = parseKeiEntry(typeValue, rawValue);
+      if (!parsed.ok) {
+        await interaction.reply({ ephemeral: true, content: `❌ ${parsed.error}` });
+        return;
+      }
+
+      // 実在確認と安全チェック（追加・削除共通）
+      const type = parsed.type;
+      const targetId = parsed.entry.value;
+      if (type.kind === 'user') {
+        if (type.value === 'block_user' && isOwnerId(targetId)) {
+          await interaction.reply({ ephemeral: true, content: '❌ オーナーは禁止ユーザーに追加できません。' });
+          return;
+        }
+        const user = await client.users.fetch(targetId).catch(() => null);
+        if (!user) {
+          await interaction.reply({ ephemeral: true, content: '❌ そのユーザーが見つかりません。IDを確認してください。' });
+          return;
+        }
+      } else if (type.kind === 'role') {
+        const role = await interaction.guild.roles.fetch(targetId).catch(() => null);
+        if (!role) {
+          await interaction.reply({ ephemeral: true, content: '❌ そのロールがこのサーバーに見つかりません。' });
+          return;
+        }
+        if (role.id === interaction.guild.id) {
+          await interaction.reply({ ephemeral: true, content: '❌ @everyone は追加できません。' });
+          return;
+        }
+        if ((type.value === 'extra_role' || type.value === 'join_role') && role.managed) {
+          await interaction.reply({ ephemeral: true, content: '❌ Botや連携サービス専用のロールは付与用に追加できません。' });
+          return;
+        }
+      } else if (type.kind === 'channel') {
+        const channel = await interaction.guild.channels.fetch(targetId).catch(() => null);
+        if (!channel || !channel.isTextBased()) {
+          await interaction.reply({ ephemeral: true, content: '❌ そのテキストチャンネルがこのサーバーに見つかりません。' });
+          return;
+        }
+      }
+
+      if (operation === 'remove') {
+        const result = removeKeiEntry(interaction.guildId, parsed);
+        if (!result.removed) {
+          await interaction.reply({
+            ephemeral: true,
+            content: `その追加データは見つかりませんでした（${type.name}: ${rawValue}）。引数なしの /計 で一覧を確認してください。`,
+          });
+          return;
+        }
+        await sendLog(
+          interaction.guild,
+          result.settings,
+          new EmbedBuilder()
+            .setTitle('🧮 /計 追加データを削除')
+            .setColor(0xfee75c)
+            .setDescription(
+              `実行: <@${interaction.user.id}>\n削除: ${formatKeiEntry(result.entry)}\n残りの合計（計）: ${result.entries.length}件`)
+            .setTimestamp(),
+        );
+        await interaction.reply({
+          ephemeral: true,
+          content: `🗑️ 削除しました: ${formatKeiEntry(result.entry)}\n残りの合計（計）: ${result.entries.length}件`,
+        });
+        return;
+      }
+
+      // 追加して稼働（既存データは上書きせず、リストへ積み上げる）
+      const result = addKeiEntry(interaction.guildId, parsed, interaction.user.id);
+      if (!result.added) {
+        await interaction.reply({
+          ephemeral: true,
+          content: `すでに稼働中です（重複のため追加していません）: ${formatKeiEntry(result.entry)}\n合計（計）: ${result.entries.length}件`,
+        });
+        return;
+      }
+
+      const effectNote = {
+        ng_word: 'この言葉を含むメッセージは削除されます。',
+        keyword_response: 'キーワードを含むメッセージにBotが返信します。',
+        allow_user: '嵐対策・スパム対策・新規垢対策の対象外になります。',
+        allow_role: 'このロールの保持者はスパム対策の対象外になります。',
+        block_user: '参加時にキック、メッセージ削除、認証拒否の対象になります。',
+        extra_role: 'Web認証成功時にこのロールも付与されます。',
+        join_role: 'サーバー参加時にこのロールが自動付与されます。',
+        extra_log_channel: '管理ログがこのチャンネルにも送られます。',
+      }[type.value] || '';
+
+      await sendLog(
+        interaction.guild,
+        result.settings,
+        new EmbedBuilder()
+          .setTitle('🧮 /計 データ追加・稼働開始')
+          .setColor(0x57f287)
+          .setDescription(
+            `実行: <@${interaction.user.id}>\n追加: ${formatKeiEntry(result.entry)}\n${effectNote}\n合計（計）: ${result.entries.length}件`)
+          .setTimestamp(),
+      );
+      await interaction.reply({
+        ephemeral: true,
+        content:
+          `✅ 追加して稼働開始しました: ${formatKeiEntry(result.entry)}\n` +
+          `${effectNote}\n合計（計）: ${result.entries.length}件`,
+      });
+      return;
+    }
+
     // ---- /オーナー確認（オーナー専用） ----
     if (interaction.isChatInputCommand() && interaction.commandName === 'オーナー確認') {
       if (!isOwnerId(interaction.user.id)) {
@@ -395,6 +627,7 @@ client.on('interactionCreate', async (interaction) => {
           `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定'}\n` +
           `・${logNote}\n` +
           `・嵐モード: ${isRaidActive(interaction.guildId) ? `発動中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}\n` +
+          `・/計 追加データ: 合計${getKeiEntries(settings).length}件（引数なしの /計 で一覧）\n` +
           '・オーナーは嵐対策・スパム対策・サブ垢チェックの対象外です。',
       });
       return;
@@ -489,6 +722,9 @@ client.on('interactionCreate', async (interaction) => {
         );
       };
 
+      if (!isOwnerId(interaction.user.id) && hasKeiEntry(settings, 'block_user', interaction.user.id)) {
+        return fail('このアカウントは認証対象外です');
+      }
       if (!settings.roleId) return fail('認証ロールが未設定です。管理者に /認証設定 を依頼してください');
 
       // 嵐モード中は自動承認（認証ロール付与）を一時停止（オーナーは対象外）
@@ -537,7 +773,16 @@ client.on('interactionCreate', async (interaction) => {
       }
       usedNonces.add(payload.nonce);
 
-      await interaction.reply({ ephemeral: true, content: '✅ 認証完了！ロールを付与しました。' });
+      // /計 で追加された認証追加ロールも全部付与する（失敗分は管理ログへ）。
+      const failedExtraRoles = await kei.grantExtraRoles(member, settings);
+      await interaction.reply({
+        ephemeral: true,
+        content:
+          '✅ 認証完了！ロールを付与しました。' +
+          (failedExtraRoles.length > 0
+            ? `\n※ 追加ロールの一部（${failedExtraRoles.map((id) => `<@&${id}>`).join(' ')}）は付与できませんでした。管理者に確認してください。`
+            : ''),
+      });
       await sendLog(
         interaction.guild,
         settings,
