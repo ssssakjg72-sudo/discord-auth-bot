@@ -15,6 +15,7 @@
 const { EmbedBuilder, GuildVerificationLevel, PermissionFlagsBits } = require('discord.js');
 const { accountAgeDays, accountCreatedAt } = require('./auth-code');
 const { getSettings, isOwnerId } = require('./settings');
+const { hasKeiEntry, entriesOfType } = require('./kei');
 
 // guildId -> { joins: number[], raidUntil: number, prevVerificationLevel: number|null, timer }
 const guildState = new Map();
@@ -141,8 +142,9 @@ function createRaidProtection({ sendLog, reportError }) {
   async function handleMemberAdd(member) {
     const guild = member.guild;
     const settings = getSettings(guild.id);
-    // オーナーは新規アカウント対策の対象外で、参加ラッシュの人数にも数えない。
+    // オーナーと /計 の許可ユーザーは新規アカウント対策の対象外で、参加ラッシュの人数にも数えない。
     if (!settings.raidEnabled || member.user.bot || isOwnerId(member.user.id)) return;
+    if (hasKeiEntry(settings, 'allow_user', member.user.id)) return;
 
     // ---- 新規アカウント対策 ----
     const ageDays = accountAgeDays(member.user.id);
@@ -201,6 +203,10 @@ function createRaidProtection({ sendLog, reportError }) {
     // オーナーはスパム対策の対象外。
     if (isOwnerId(message.author.id)) return;
     const settings = getSettings(message.guild.id);
+    // /計 の許可ユーザー・許可ロールはスパム対策の対象外。
+    if (hasKeiEntry(settings, 'allow_user', message.author.id)) return;
+    const allowRoleIds = entriesOfType(settings, 'allow_role').map((entry) => entry.value);
+    if (allowRoleIds.some((roleId) => message.member.roles.cache.has(roleId))) return;
     if (!settings.raidEnabled || !settings.raidSpamEnabled) return;
 
     // 管理者・モデレーターは対象外

@@ -71,12 +71,16 @@ function envDefaults() {
     spamWindowSeconds: envNumber('SPAM_WINDOW_SECONDS', 5),
     spamMentionLimit: envNumber('SPAM_MENTION_LIMIT', 5),
     spamTimeoutMinutes: envNumber('SPAM_TIMEOUT_MINUTES', 5),
+    // /計 で追加されたデータ（ルール・対象のリスト）。保存分があればそちらを使う。
+    keiEntries: [],
   };
 }
 
 function getSettings(guildId) {
   // ownerId は環境変数（または既定値）だけで決め、サーバーごとの保存設定では上書きできないようにする。
-  return { ...envDefaults(), ...(store[guildId] || {}), ownerId: OWNER_ID };
+  const settings = { ...envDefaults(), ...(store[guildId] || {}), ownerId: OWNER_ID };
+  if (!Array.isArray(settings.keiEntries)) settings.keiEntries = [];
+  return settings;
 }
 
 function saveSettings(guildId, patch) {
