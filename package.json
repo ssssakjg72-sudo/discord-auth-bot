@@ -9,9 +9,9 @@
   "main": "index.js",
   "name": "discord-auth-bot",
   "scripts": {
-    "check": "node --check index.js && node --check src/auth-code.js && node --check src/auth-role.js && node --check src/settings.js && node --check src/http-server.js && node --check src/raid.js && node --check src/kei.js && node --check src/admin.js && node --check src/features.js && node --check src/message-log.js",
+    "check": "node --check index.js && node --check src/auth-code.js && node --check src/auth-role.js && node --check src/settings.js && node --check src/http-server.js && node --check src/raid.js && node --check src/kei.js && node --check src/admin.js && node --check src/features.js && node --check src/message-log.js && node --check src/maintenance.js",
     "start": "node index.js"
   },
   "type": "commonjs",
-  "version": "1.8.0"
+  "version": "1.9.0"
 }

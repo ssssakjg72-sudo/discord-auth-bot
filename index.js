@@ -67,6 +67,9 @@ const { randomUUID } = require('crypto');
 const { getSettings, saveSettings, OWNER_ID, isOwnerId } = require('./src/settings');
 const { ensureAuthRole, authRoleActionNote } = require('./src/auth-role');
 const { startHttpServer } = require('./src/http-server');
+const {
+  getMaintenance, setMaintenance, isStopped, maintenanceMessage,
+} = require('./src/maintenance');
 const { createRaidProtection, isRaidActive, raidRemainingMinutes } = require('./src/raid');
 const {
   KEI_TYPES,
@@ -168,6 +171,15 @@ const commands = [
           { name: '削除', value: 'remove' },
           { name: '一覧と合計', value: 'list' },
         ),
+    ),
+  new SlashCommandBuilder()
+    .setName('メンテナンス')
+    .setDescription('メンテナンスモードのON/OFFと状態確認（オーナー専用。停止カテゴリ選択は管理ページ）')
+    .addBooleanOption((o) =>
+      o.setName('有効').setDescription('ONで開始、OFFで終了。省略で現在の状態を表示').setRequired(false),
+    )
+    .addStringOption((o) =>
+      o.setName('理由').setDescription('実行者への案内に表示する理由（任意）').setRequired(false).setMaxLength(500),
     ),
   new SlashCommandBuilder()
     .setName('オーナー確認')
@@ -387,8 +399,8 @@ client.on('guildMemberAdd', async (member) => {
   try {
     const result = await kei.handleMemberAdd(member);
     if (result && result.blocked) return;
-    await raid.handleMemberAdd(member);
-    await handleMemberAddWelcome(member);
+    if (!isStopped('raid')) await raid.handleMemberAdd(member);
+    if (!isStopped('welcome')) await handleMemberAddWelcome(member);
   } catch (err) {
     await reportError('メンバー参加処理（/計・嵐対策）', err, {
       guild: member.guild,
@@ -403,8 +415,8 @@ client.on('messageCreate', async (message) => {
   try {
     const deleted = await kei.handleMessage(message);
     if (deleted) return;
-    await raid.handleMessage(message);
-    await handleMessageForLevel(message);
+    if (!isStopped('raid')) await raid.handleMessage(message);
+    if (!isStopped('level')) await handleMessageForLevel(message);
   } catch (err) {
     await reportError('メッセージ処理（/計・嵐対策）', err, {
       guild: message.guild,
@@ -418,7 +430,7 @@ client.on('messageCreate', async (message) => {
 // 削除・編集メッセージの記録（Bot自身のメッセージは除外、管理ログへ送信）
 client.on('messageDelete', async (message) => {
   try {
-    await handleMessageDelete(message, { sendLog, reportError });
+    if (!isStopped('messageLog')) await handleMessageDelete(message, { sendLog, reportError });
   } catch (err) {
     await reportError('削除メッセージ記録', err, { guild: message.guild || null }).catch((reportErr) =>
       console.error('削除記録エラーの報告に失敗:', reportErr),
@@ -428,7 +440,7 @@ client.on('messageDelete', async (message) => {
 
 client.on('messageDeleteBulk', async (messages) => {
   try {
-    await handleMessageDeleteBulk(messages, { sendLog, reportError });
+    if (!isStopped('messageLog')) await handleMessageDeleteBulk(messages, { sendLog, reportError });
   } catch (err) {
     console.error('一括削除メッセージ記録エラー:', err);
   }
@@ -436,7 +448,7 @@ client.on('messageDeleteBulk', async (messages) => {
 
 client.on('messageUpdate', async (oldMessage, newMessage) => {
   try {
-    await handleMessageUpdate(oldMessage, newMessage, { sendLog, reportError });
+    if (!isStopped('messageLog')) await handleMessageUpdate(oldMessage, newMessage, { sendLog, reportError });
   } catch (err) {
     await reportError('編集メッセージ記録', err, { guild: newMessage.guild || null }).catch((reportErr) =>
       console.error('編集記録エラーの報告に失敗:', reportErr),
@@ -473,6 +485,19 @@ client.on('guildCreate', async (guild) => {
 
 client.on('interactionCreate', async (interaction) => {
   try {
+    // ---- メンテナンス: 停止カテゴリの便利コマンドだけ止める ----
+    // 認証・管理系（/計 /認証設定 /認証パネル /嵐対策設定 /削除ログ等）と
+    // オーナーは常時稼働。
+    if (interaction.isChatInputCommand() && !isOwnerId(interaction.user.id)) {
+      const featureNames = ['ヘルプ', 'サーバー情報', 'ユーザー情報', 'お知らせ', '投票', '抽選', 'リマインダー', 'レベル', 'ランク', 'ウェルカム設定'];
+      const stoppedHere = (isStopped('features') && featureNames.includes(interaction.commandName))
+        || (isStopped('level') && ['レベル', 'ランク'].includes(interaction.commandName));
+      if (stoppedHere) {
+        await interaction.reply({ ephemeral: true, content: maintenanceMessage() });
+        return;
+      }
+    }
+
     // ---- 便利機能コマンド（/ヘルプ /投票 /レベル など） ----
     if (await handleFeatureCommand(interaction, { canManage, denyIfCannotManage })) return;
 
@@ -727,6 +752,41 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
+    // ---- /メンテナンス（オーナー専用） ----
+    if (interaction.isChatInputCommand() && interaction.commandName === 'メンテナンス') {
+      if (!isOwnerId(interaction.user.id)) {
+        await interaction.reply({ ephemeral: true, content: 'このコマンドはBotオーナー専用です。' });
+        return;
+      }
+      const enabled = interaction.options.getBoolean('有効');
+      const reason = interaction.options.getString('理由') || '';
+      const maintenance = enabled === null
+        ? getMaintenance()
+        : setMaintenance(enabled, reason, interaction.user.id);
+      if (enabled !== null) {
+        await sendLog(
+          interaction.guild,
+          getSettings(interaction.guildId),
+          new EmbedBuilder()
+            .setTitle(maintenance.enabled ? '🛠️ メンテナンスモード開始' : '✅ メンテナンスモード終了')
+            .setColor(maintenance.enabled ? 0xf0b232 : 0x57f287)
+            .setDescription(
+              `実行: <@${interaction.user.id}>\n`
+              + (maintenance.enabled
+                ? `停止中: ${maintenance.stoppedNames.join('、') || 'なし'}（認証と管理系は通常どおり）${maintenance.reason ? `\n理由: ${maintenance.reason}` : ''}`
+                : '通常運転に戻りました。'))
+            .setTimestamp(),
+        );
+      }
+      await interaction.reply({
+        ephemeral: true,
+        content: maintenance.enabled
+          ? `🛠️ メンテナンス中です。\n・停止中: ${maintenance.stoppedNames.join('、') || 'なし'}\n・認証と管理系は通常どおり動きます。${maintenance.reason ? `\n・理由: ${maintenance.reason}` : ''}\n停止する機能の選択は管理ページ /admin でできます。`
+          : '✅ 通常運転中です。メンテナンスを開始するには `/メンテナンス 有効:True`、停止カテゴリの選択は管理ページ /admin でできます。',
+      });
+      return;
+    }
+
     // ---- /オーナー確認（オーナー専用） ----
     if (interaction.isChatInputCommand() && interaction.commandName === 'オーナー確認') {
       if (!isOwnerId(interaction.user.id)) {
@@ -759,6 +819,7 @@ client.on('interactionCreate', async (interaction) => {
           `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定（/認証パネル 実行時に「認証済み」を自動作成）'}\n` +
           `・${logNote}\n` +
           `・嵐モード: ${isRaidActive(interaction.guildId) ? `発動中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}\n` +
+          `・メンテナンス: ${getMaintenance().enabled ? `ON（停止中: ${getMaintenance().stoppedNames.join('、') || 'なし'}）` : 'OFF（通常運転）'}\n` +
           `・/計 追加データ: 合計${getKeiEntries(settings).length}件（引数なしの /計 で一覧）\n` +
           '・オーナーは嵐対策・スパム対策・サブ垢チェックの対象外です。',
       });
@@ -801,7 +862,7 @@ client.on('interactionCreate', async (interaction) => {
     // ---- ボタン: Web認証ページへのリンク提示 ----
     if (interaction.isButton() && interaction.customId === 'auth_start') {
       // 嵐モード中は自動承認（認証ロール付与）を一時停止（オーナーは対象外）
-      if (!isOwnerId(interaction.user.id) && isRaidActive(interaction.guildId)) {
+      if (!isOwnerId(interaction.user.id) && !isStopped('raid') && isRaidActive(interaction.guildId)) {
         await interaction.reply({
           ephemeral: true,
           content: `🚨 現在、嵐対策のため認証を一時停止しています。約${raidRemainingMinutes(interaction.guildId)}分後に再度お試しください。`,
@@ -864,7 +925,7 @@ client.on('interactionCreate', async (interaction) => {
       // 認証ロール未設定でもここでは止めない。コード照合後に自動作成／作り直しする。
 
       // 嵐モード中は自動承認（認証ロール付与）を一時停止（オーナーは対象外）
-      if (!isOwnerId(interaction.user.id) && isRaidActive(interaction.guildId)) {
+      if (!isOwnerId(interaction.user.id) && !isStopped('raid') && isRaidActive(interaction.guildId)) {
         return fail(`嵐対策のため認証を一時停止しています。約${raidRemainingMinutes(interaction.guildId)}分後に再度お試しください`);
       }
 
