@@ -15,17 +15,21 @@ const TTS_BOT_PERMISSIONS =
   1024 + 2048 + 16384 + 65536 + 1048576 + 2097152 + 33554432; // = 36785152
 
 const TTS_BOT_REQUIREMENTS = [
-  'discord.py[voice]>=2.7.0',
-  'PyNaCl>=1.5.0',
+  'discord.py[voice]>=2.7.1,<2.8',
+  // DAVE（ボイスE2EE）は必須。ただし davey 0.2系は discord.py 2.7.1 と
+  // 組み合わせるとDAVEの鍵遷移が完了せず、発言マークは出るのに
+  // クライアントが復号できず無音になるため、動作確認済みの0.1系に固定する
+  'davey>=0.1.6,<0.2',
+  'PyNaCl>=1.5.0,<1.6',
   // システムにffmpegが無い環境でも再生できるよう、ffmpegバイナリ同梱版も入れる
   // （新しい版はバイナリが巨大でインストール上限200MBを超えるため0.5系に固定）
   'imageio-ffmpeg>=0.5.1,<0.6',
   'gTTS>=2.5.0',
-  'aiohttp>=3.9.0',
+  'aiohttp>=3.9.0,<4',
   '',
 ].join('\n');
 
-const TTS_BOT_MAIN = String.raw`# 読み上げBot（サンプル） v1.24.0
+const TTS_BOT_MAIN = String.raw`# 読み上げBot（サンプル） v1.25.0
 # トークンは環境変数 DISCORD_TOKEN で渡します（コードに直書きしないでください）。
 # 使い方: ボイスチャンネルに入って /join → そのテキストチャンネルの
 # メッセージを自動で読み上げます。/help でコマンド一覧（!join等の旧コマンドも使えます）。
@@ -33,17 +37,20 @@ const TTS_BOT_MAIN = String.raw`# 読み上げBot（サンプル） v1.24.0
 import asyncio
 import io
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import time
+import wave
 
 import aiohttp
 import discord
 from discord import app_commands
 from gtts import gTTS
 
-TTS_BOT_VERSION = "1.24.0"
+TTS_BOT_VERSION = "1.25.0"
 
 TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 VOICEVOX_URL = os.getenv("VOICEVOX_URL", "").strip().rstrip("/")
@@ -86,7 +93,39 @@ last_error_notice = {}  # guild_id -> 最後にエラー通知した時刻（連
 audio_stats = {
     "synthOk": 0, "synthFail": 0, "playOk": 0, "playFail": 0,
     "lastEngine": "", "lastAudioBytes": 0, "lastError": "",
+    "lastFormat": "", "lastDurationSec": None,
+    "lastPackets": 0, "lastPlayBytes": 0, "lastMode": "",
+    "lastVolume": None, "lastPlaySec": None,
 }
+
+
+def _version_tuple(text):
+    parts = []
+    for chunk in str(text or "").split("."):
+        digits = ""
+        for ch in chunk:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+# --- ライブラリのバージョン（無音問題の切り分け用にログ・状態へ出す） ---
+# DAVE（ボイスE2EE）は必須だが、davey 0.2系＋discord.py 2.7.1 では
+# DAVEの鍵遷移が完了せず、発言マークは出るのに復号できず無音になる。
+# requirements.txt で davey>=0.1.6,<0.2 に固定し、ここでも検出して警告する。
+try:
+    import davey as _davey_module
+    DAVEY_VERSION = str(getattr(_davey_module, "__version__", "") or "")
+    DAVEY_PROTOCOL = getattr(_davey_module, "DAVE_PROTOCOL_VERSION", None)
+except Exception:
+    DAVEY_VERSION = ""
+    DAVEY_PROTOCOL = None
+DAVEY_SILENT_BUG = bool(DAVEY_VERSION) and _version_tuple(DAVEY_VERSION) >= (0, 2)
+DISCORD_PY_VERSION = str(getattr(discord, "__version__", "") or "")
+AIOHTTP_VERSION = str(getattr(aiohttp, "__version__", "") or "")
 
 
 def resolve_ffmpeg():
@@ -130,10 +169,28 @@ def ensure_opus():
 
 OPUS_LOADED = ensure_opus()
 try:
-    import nacl  # noqa: F401  (ボイス暗号化に必須。discord.py[voice]で入る)
+    import nacl  # ボイス暗号化に必須。discord.py[voice]で入る
     NACL_AVAILABLE = True
+    NACL_VERSION = str(getattr(nacl, "__version__", "") or "")
 except Exception:
     NACL_AVAILABLE = False
+    NACL_VERSION = ""
+
+
+def davey_text():
+    if not DAVEY_VERSION:
+        return "❌ daveyなし（DAVE/E2EE不可。再作成して依存を入れ直してください）"
+    if DAVEY_SILENT_BUG:
+        return ("❌ davey " + DAVEY_VERSION + "（無音になる組み合わせ。"
+                "/runnerで同じトークンを押して再作成し、davey 0.1系へ入れ直してください）")
+    return "✅ davey " + DAVEY_VERSION + "（DAVE/E2EE対応）"
+
+
+def versions_text():
+    return ("discord.py " + (DISCORD_PY_VERSION or "?")
+            + " ／ davey " + (DAVEY_VERSION or "なし")
+            + " ／ PyNaCl " + (NACL_VERSION or "なし")
+            + " ／ aiohttp " + (AIOHTTP_VERSION or "?"))
 
 
 def audio_diagnostics_text():
@@ -141,7 +198,79 @@ def audio_diagnostics_text():
               else "同梱版 imageio-ffmpeg") + "）") if FFMPEG_PATH else "❌ ffmpegなし"
     opus = "✅ Opusあり" if OPUS_LOADED else "⚠️ libopusなし（ffmpegでOpus変換して再生）"
     nacl = "✅ PyNaClあり" if NACL_AVAILABLE else "❌ PyNaClなし（ボイス暗号化不可）"
-    return ffmpeg + " ／ " + opus + " ／ " + nacl
+    return ffmpeg + " ／ " + opus + " ／ " + nacl + " ／ " + davey_text()
+
+
+def dave_state(voice):
+    """DAVE（E2EE）セッションの状態。内部属性が無ければ None のまま返す。"""
+    state = {"protocolVersion": None, "canEncrypt": None,
+             "sessionReady": None, "downgraded": None}
+    try:
+        conn = getattr(voice, "_connection", None)
+        if conn is None:
+            return state
+        state["protocolVersion"] = getattr(conn, "dave_protocol_version", None)
+        state["canEncrypt"] = bool(getattr(conn, "can_encrypt", False))
+        session = getattr(conn, "dave_session", None)
+        state["sessionReady"] = (
+            bool(getattr(session, "ready", False)) if session is not None else False
+        )
+        state["downgraded"] = bool(getattr(conn, "dave_downgraded", False))
+    except Exception:
+        pass
+    return state
+
+
+def dave_ready(voice):
+    state = dave_state(voice)
+    # ステージチャンネル等DAVEなし（0）や、内部状態が取れない場合は止めない
+    if state["protocolVersion"] in (0, None):
+        return True
+    return bool(state["canEncrypt"])
+
+
+def dave_state_text(voice):
+    state = dave_state(voice)
+    if state["protocolVersion"] is None:
+        return "DAVE状態不明"
+    if state["protocolVersion"] == 0:
+        return "DAVEなし（ステージチャンネル等）"
+    if state["canEncrypt"]:
+        return "✅ DAVE暗号化準備OK（v" + str(state["protocolVersion"]) + "）"
+    return ("⚠️ DAVE暗号化準備中（v" + str(state["protocolVersion"])
+            + "・セッションready=" + str(state["sessionReady"]) + "）")
+
+
+async def wait_dave_ready(voice, timeout=12.0):
+    """再生前にDAVE暗号化の準備完了を待つ。
+
+    準備前に送ったフレームは未暗号化のまま出て、聞く側で捨てられて
+    無音になる（発言マークだけ出る）ため、ここで待ってから再生する。
+    """
+    if dave_ready(voice):
+        return True
+    channel = getattr(voice, "channel", None)
+    humans = []
+    try:
+        humans = [m for m in (channel.members if channel else []) if not m.bot]
+    except Exception:
+        humans = []
+    if channel is not None and not humans:
+        return True  # 誰も聞いていないので待たない
+    print("⏳ DAVE暗号化の準備待ち… " + dave_state_text(voice)
+          + "（davey " + (DAVEY_VERSION or "なし") + "）", flush=True)
+    started = time.time()
+    while time.time() - started < timeout:
+        await asyncio.sleep(0.25)
+        if not voice.is_connected():
+            return False
+        if dave_ready(voice):
+            print("✅ DAVE暗号化の準備OK（"
+                  + str(round(time.time() - started, 1)) + "秒待ちました）", flush=True)
+            return True
+    print("⚠️ DAVE暗号化の準備が終わりません: " + dave_state_text(voice)
+          + " ／ " + versions_text(), flush=True)
+    return False
 
 
 def load_settings():
@@ -173,6 +302,7 @@ def get_settings(guild_id):
     current.setdefault("engine", DEFAULT_ENGINE)
     current.setdefault("speaker", DEFAULT_SPEAKER)
     current.setdefault("speed", 1.0)
+    current.setdefault("volume", 1.0)
     current.setdefault("auto_read", True)
     if not isinstance(current.get("dictionary"), dict):
         current["dictionary"] = {}
@@ -221,6 +351,7 @@ def status_snapshot():
                 "queue": queued,
                 "speaking": bool(speaking.get(guild.id)),
                 "current": (speaking.get(guild.id) or "")[:60],
+                "dave": dave_state(voice),
             })
     speaking_count = len([g for g in speaking if speaking.get(g)])
     if speaking_count:
@@ -246,6 +377,13 @@ def status_snapshot():
         "ffmpeg": {"available": bool(FFMPEG_PATH), "source": FFMPEG_SOURCE},
         "opusLoaded": OPUS_LOADED,
         "naclAvailable": NACL_AVAILABLE,
+        "versions": {
+            "discordPy": DISCORD_PY_VERSION,
+            "davey": DAVEY_VERSION,
+            "pynacl": NACL_VERSION,
+            "aiohttp": AIOHTTP_VERSION,
+        },
+        "daveyOk": bool(DAVEY_VERSION) and not DAVEY_SILENT_BUG,
         "audio": dict(audio_stats),
     }
 
@@ -355,6 +493,89 @@ def check_audio(audio, engine):
     return audio
 
 
+def verify_audio(audio, engine):
+    """合成した音声ファイルの形式と長さを検証する（無音の切り分け用）。
+
+    形式が不明・極端に短い場合は、再生しても聞こえないので例外にする。
+    """
+    info = {"format": "unknown", "durationSec": None}
+    if audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(audio), "rb") as wf:
+                rate = wf.getframerate()
+                frames = wf.getnframes()
+                info["format"] = ("wav " + str(wf.getnchannels()) + "ch "
+                                  + str(rate) + "Hz")
+                if rate:
+                    info["durationSec"] = round(frames / rate, 2)
+        except Exception as exc:
+            raise RuntimeError(engine + "のWAVが壊れています: " + str(exc))
+    elif audio[:4] == b"OggS":
+        info["format"] = "ogg/opus"
+    elif audio[:3] == b"ID3" or (
+        len(audio) > 2 and audio[0] == 0xFF and (audio[1] & 0xE0) == 0xE0
+    ):
+        info["format"] = "mp3"
+        # ID3v2タグを飛ばして最初のMP3フレームからビットレートを読み、長さを概算
+        offset = 0
+        if audio[:3] == b"ID3" and len(audio) > 10:
+            size = ((audio[6] & 0x7F) << 21) | ((audio[7] & 0x7F) << 14) \
+                | ((audio[8] & 0x7F) << 7) | (audio[9] & 0x7F)
+            offset = 10 + size
+        bitrates_v1 = [0, 32, 40, 48, 56, 64, 80, 96,
+                       112, 128, 160, 192, 224, 256, 320]
+        bitrates_v2 = [0, 8, 16, 24, 32, 40, 48, 56,
+                       64, 80, 96, 112, 128, 144, 160]
+        for pos in range(offset, min(len(audio) - 3, offset + 4096)):
+            if audio[pos] == 0xFF and (audio[pos + 1] & 0xE0) == 0xE0:
+                version = (audio[pos + 1] >> 3) & 0x03
+                index = (audio[pos + 2] >> 4) & 0x0F
+                table = bitrates_v1 if version == 3 else bitrates_v2
+                if 0 < index < len(table) and table[index]:
+                    info["durationSec"] = round(
+                        len(audio) * 8 / (table[index] * 1000), 2
+                    )
+                    info["format"] = "mp3 " + str(table[index]) + "kbps"
+                break
+    else:
+        raise RuntimeError(
+            engine + "の音声形式が不明です（" + str(len(audio)) + "バイト・先頭 "
+            + audio[:4].hex() + "）。合成に失敗している可能性があります"
+        )
+    if info["durationSec"] is not None and info["durationSec"] < 0.1:
+        raise RuntimeError(
+            engine + "の音声が短すぎます（約" + str(info["durationSec"]) + "秒）"
+        )
+    return info
+
+
+def make_beep_audio():
+    """診断用ビープ音（880Hz・1.2秒・ステレオWAV）をその場で作る。
+
+    合成（gTTS/VOICEVOX）を通らないので、ビープが聞こえて声が聞こえない
+    場合は合成側、両方聞こえない場合はDAVE・権限・音量側の問題と切り分けできる。
+    """
+    rate = 48000
+    seconds = 1.2
+    freq = 880
+    total = int(rate * seconds)
+    frames = bytearray()
+    for i in range(total):
+        envelope = min(1.0, i / (rate * 0.02), (total - i) / (rate * 0.05))
+        if envelope < 0:
+            envelope = 0
+        sample = int(0.5 * 32767 * envelope
+                     * math.sin(2 * math.pi * freq * i / rate))
+        frames += struct.pack("<hh", sample, sample)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
 async def synth_gtts_retry(text):
     """gTTSは一時的な制限・通信失敗が多いので、少し待って再試行する。"""
     last_exc = None
@@ -398,10 +619,16 @@ async def synth(text, settings):
                 audio = check_audio(await synth_voicevox(text, settings), "VOICEVOX")
             else:
                 audio = await synth_gtts_retry(text)
+            verified = verify_audio(audio, name)
             audio_stats["synthOk"] += 1
             audio_stats["lastEngine"] = name
             audio_stats["lastAudioBytes"] = len(audio)
+            audio_stats["lastFormat"] = verified["format"]
+            audio_stats["lastDurationSec"] = verified["durationSec"]
             print("🎵 音声合成OK: " + name + " " + str(len(audio)) + "バイト"
+                  + " ／ " + verified["format"]
+                  + (" ／ 約" + str(verified["durationSec"]) + "秒"
+                     if verified["durationSec"] is not None else "")
                   + "（" + str(round((time.time() - started) * 1000)) + "ms）",
                   flush=True)
             return audio, name
@@ -412,10 +639,24 @@ async def synth(text, settings):
     raise RuntimeError("音声合成に失敗しました（" + " ／ ".join(errors) + "）")
 
 
+def volume_of(settings):
+    try:
+        volume = float(settings.get("volume", 1.0))
+    except (TypeError, ValueError):
+        volume = 1.0
+    return max(0.1, min(2.0, volume))
+
+
 def make_source(audio, settings, prefer_opus):
-    """再生ソースを作る。libopusが無い環境ではffmpegでOpus変換して送る。"""
+    """再生ソースを作る。libopusが無い環境ではffmpegでOpus変換して送る。
+
+    注意: FFmpegOpusAudio に codec="libopus" を渡すと discord.py は
+    コピー（再エンコードなし）扱いにしてしまうため、codecは指定しない。
+    音量はffmpegのvolumeフィルタで掛ける（既定1.0＝等倍）。
+    """
     speed = float(settings.get("speed", 1.0))
-    filters = ["volume=0.8"]
+    volume = volume_of(settings)
+    filters = ["volume=" + format(volume, ".2f")]
     if abs(speed - 1.0) > 0.01:
         filters.append("atempo=" + str(speed))
     options = "-filter:a " + ",".join(filters)
@@ -428,6 +669,37 @@ def make_source(audio, settings, prefer_opus):
         io.BytesIO(audio), pipe=True, executable=FFMPEG_PATH, options=options,
     )
     return discord.PCMVolumeTransformer(source, volume=1.0), "pcm"
+
+
+class CountingSource(discord.AudioSource):
+    """実際に送ったパケット数・バイト数を数える（無音の切り分け用）。"""
+
+    def __init__(self, source):
+        self.source = source
+        self.packets = 0
+        self.bytes_sent = 0
+        self.silence_packets = 0
+
+    def read(self):
+        data = self.source.read()
+        if data:
+            self.packets += 1
+            self.bytes_sent += len(data)
+            if data == b"\xf8\xff\xfe" or not any(data):
+                self.silence_packets += 1
+        return data
+
+    def is_opus(self):
+        try:
+            return bool(self.source.is_opus())
+        except Exception:
+            return False
+
+    def cleanup(self):
+        try:
+            self.source.cleanup()
+        except Exception:
+            pass
 
 
 async def play_once(voice, source):
@@ -474,7 +746,11 @@ async def notify_read_error(guild, text):
 async def worker(guild_id):
     queue = queues.setdefault(guild_id, asyncio.Queue())
     while True:
-        text = await queue.get()
+        item = await queue.get()
+        if isinstance(item, str):
+            item = {"text": item}
+        text = str(item.get("text") or "")
+        is_beep = bool(item.get("beep"))
         guild = client.get_guild(guild_id)
         try:
             voice = guild.voice_client if guild else None
@@ -492,6 +768,11 @@ async def worker(guild_id):
                     "PyNaClがありません（ボイス暗号化に必須）。"
                     "/runnerで読み上げBotを再作成して依存を入れ直してください"
                 )
+            if not DAVEY_VERSION:
+                raise RuntimeError(
+                    "daveyがありません（DAVE/E2EEに必須）。"
+                    "/runnerで同じトークンを押して再作成し、依存を入れ直してください"
+                )
             speaking[guild_id] = text
             await announce_status(
                 "speaking",
@@ -499,25 +780,73 @@ async def worker(guild_id):
                 + "（待ち " + str(queue.qsize()) + "件）",
             )
             settings = get_settings(guild_id)
-            audio, engine = await synth(text, settings)
+            if is_beep:
+                audio = make_beep_audio()
+                engine = "beep"
+                verified = verify_audio(audio, engine)
+                audio_stats["lastEngine"] = engine
+                audio_stats["lastAudioBytes"] = len(audio)
+                audio_stats["lastFormat"] = verified["format"]
+                audio_stats["lastDurationSec"] = verified["durationSec"]
+                print("🔔 診断ビープ音を再生します（合成を通らないテスト音・"
+                      + verified["format"] + "・約"
+                      + str(verified["durationSec"]) + "秒）", flush=True)
+            else:
+                audio, engine = await synth(text, settings)
             voice = guild.voice_client
             if not voice or not voice.is_connected():
                 raise RuntimeError("合成中にボイスから切断されました（/join し直してください）")
+            # DAVE暗号化の準備前に送ると未暗号化フレームが捨てられて無音になる
+            if not await wait_dave_ready(voice):
+                if not voice.is_connected():
+                    raise RuntimeError("ボイスから切断されました（/join し直してください）")
+                audio_stats["playFail"] += 1
+                raise RuntimeError(
+                    "DAVE暗号化の準備が終わらないため再生を止めました（このまま送ると無音になります）。"
+                    + dave_state_text(voice) + " ／ " + versions_text()
+                    + "。/leave → /join し直すか、直らなければ/runnerで同じトークンを"
+                    "押して再作成し、依存（davey 0.1系）を入れ直してください"
+                )
             # まず通常方式、再生エラーならOpus変換方式でもう一度だけ試す
             last_exc = None
             for prefer_opus in ([False, True] if OPUS_LOADED else [True]):
                 source, mode = make_source(audio, settings, prefer_opus)
+                counting = CountingSource(source)
+                play_started = time.time()
                 try:
-                    await play_once(voice, source)
+                    await play_once(voice, counting)
+                    if counting.packets == 0:
+                        raise RuntimeError(
+                            "ffmpegから音声パケットが出ませんでした（0パケット・"
+                            + mode + "方式）。音声データかffmpegの問題です"
+                        )
+                    play_sec = round(time.time() - play_started, 2)
                     audio_stats["playOk"] += 1
                     audio_stats["lastError"] = ""
+                    audio_stats["lastPackets"] = counting.packets
+                    audio_stats["lastPlayBytes"] = counting.bytes_sent
+                    audio_stats["lastMode"] = mode
+                    audio_stats["lastVolume"] = volume_of(settings)
+                    audio_stats["lastPlaySec"] = play_sec
                     print("🔊 再生OK: " + engine + " / " + mode + "方式"
+                          + " ／ " + str(counting.packets) + "パケット"
+                          + "（約" + str(round(counting.packets * 0.02, 1)) + "秒分・"
+                          + str(counting.bytes_sent) + "バイト・無音"
+                          + str(counting.silence_packets) + "パケット）"
+                          + " ／ 音量" + format(volume_of(settings), ".2f")
+                          + " ／ 実再生" + str(play_sec) + "秒"
+                          + " ／ " + dave_state_text(voice)
                           + "（ffmpeg: " + FFMPEG_SOURCE + "）", flush=True)
+                    if counting.silence_packets >= counting.packets:
+                        print("⚠️ 送ったパケットが全部無音でした。"
+                              "合成音声か音量設定を確認してください", flush=True)
                     last_exc = None
                     break
                 except Exception as exc:
                     last_exc = exc
-                    print("⚠️ 再生失敗（" + mode + "方式）:", exc, flush=True)
+                    print("⚠️ 再生失敗（" + mode + "方式・"
+                          + str(counting.packets) + "パケット送信後）:",
+                          exc, flush=True)
                     if not voice.is_connected():
                         break
             if last_exc is not None:
@@ -550,7 +879,18 @@ async def enqueue_text(guild_id, text):
     if queue.qsize() >= MAX_QUEUE:
         emit_status("queue-full", "⚠️ 読み上げの待ち行列がいっぱいです（" + str(MAX_QUEUE) + "件）")
         return False
-    await queue.put(text)
+    await queue.put({"text": text})
+    ensure_worker(guild_id)
+    emit_status("queued", None)
+    return True
+
+
+async def enqueue_beep(guild_id):
+    queue = queues.setdefault(guild_id, asyncio.Queue())
+    if queue.qsize() >= MAX_QUEUE:
+        emit_status("queue-full", "⚠️ 読み上げの待ち行列がいっぱいです（" + str(MAX_QUEUE) + "件）")
+        return False
+    await queue.put({"beep": True, "text": "🔔 診断ビープ音"})
     ensure_worker(guild_id)
     emit_status("queued", None)
     return True
@@ -586,8 +926,10 @@ HELP_TEXT = (
     "/dict add 単語 読み方 … 辞書に追加（例: /dict add 草 わら）\n"
     "/dict del 単語 … 辞書から削除\n"
     "/dict list … 辞書を表示\n"
-    "/status … 動いているか・接続先・待ち行列を確認\n"
-    "/test … テスト読み上げ（音が出るか確認）\n"
+    "/status … 動いているか・接続先・待ち行列・音声まわりを確認\n"
+    "/test … テスト読み上げ（合成した声が聞こえるか確認）\n"
+    "/beep … 診断ビープ音（合成を通らないテスト音。無音の切り分け用）\n"
+    "/volume … 音量の表示・変更（0.1〜2.0）\n"
     "/ping … 応答速度\n"
     "/help … この説明\n"
     "※ !join / !leave 等の旧コマンドもそのまま使えます"
@@ -605,10 +947,17 @@ def status_text(guild=None):
         + " ／ 応答 " + (str(snap["latencyMs"]) + "ms" if snap["latencyMs"] is not None else "確認中")
         + " ／ 稼働 " + str(snap["uptimeSec"] // 60) + "分",
         "音声まわり: " + audio_diagnostics_text(),
+        "バージョン: " + versions_text(),
         "合成 成功" + str(audio_stats["synthOk"]) + "回／失敗" + str(audio_stats["synthFail"])
         + "回 ／ 再生 成功" + str(audio_stats["playOk"]) + "回／失敗"
         + str(audio_stats["playFail"]) + "回"
+        + (" ／ 最終再生: " + str(audio_stats["lastPackets"]) + "パケット・"
+           + str(audio_stats["lastMode"]) + "方式・音量"
+           + str(audio_stats["lastVolume"])
+           if audio_stats["lastPackets"] else "")
         + (" ／ 最終エラー: " + audio_stats["lastError"] if audio_stats["lastError"] else ""),
+        "音が出ないとき: /beep（診断ビープ音）→ /test（テスト読み上げ）の順に試してください。"
+        "ビープだけ聞こえる場合は合成側、両方聞こえない場合はDAVE・権限・自分の音量設定を確認してください",
     ]
     if snap["connected"]:
         for item in snap["connected"]:
@@ -618,6 +967,16 @@ def status_text(guild=None):
                 + " / 待ち " + str(item["queue"]) + "件"
                 + (" / 読み上げ中「" + item["current"] + "」" if item["speaking"] else " / 待機中")
             )
+            if item.get("dave"):
+                dave = item["dave"]
+                if dave.get("protocolVersion") in (0, None):
+                    lines.append("　DAVE: なし／状態不明")
+                elif dave.get("canEncrypt"):
+                    lines.append("　✅ DAVE暗号化準備OK（v"
+                                 + str(dave.get("protocolVersion")) + "）")
+                else:
+                    lines.append("　⚠️ DAVE暗号化準備中（この間は音が聞こえません。"
+                                 "少し待つか /leave → /join し直してください）")
     else:
         lines.append("🎧 まだボイスチャンネルに接続していません。入って /join してください")
     if guild is not None and guild.voice_client:
@@ -640,6 +999,11 @@ async def join_voice(guild, member, text_channel):
             "PyNaClが無いためボイス再生できません。"
             "/runnerで読み上げBotを再作成して、依存パッケージを入れ直してください"
         )
+    if not DAVEY_VERSION:
+        return False, (
+            "daveyが無いためボイス再生できません（DAVE/E2EEに必須）。"
+            "/runnerで同じトークンを押して再作成し、依存パッケージを入れ直してください"
+        )
     voice_channel = member.voice.channel
     perms = voice_channel.permissions_for(guild.me)
     if not perms.connect or not perms.speak:
@@ -651,7 +1015,8 @@ async def join_voice(guild, member, text_channel):
         if guild.voice_client:
             await guild.voice_client.move_to(voice_channel)
         else:
-            await voice_channel.connect()
+            # ミュート・スピーカーミュート状態で入らないよう明示する
+            await voice_channel.connect(self_deaf=False, self_mute=False)
     except Exception as exc:
         emit_status("error", "⚠️ ボイスチャンネルに入れませんでした: " + str(exc))
         return False, "ボイスチャンネルに入れませんでした: " + str(exc)
@@ -660,14 +1025,43 @@ async def join_voice(guild, member, text_channel):
     settings["auto_read"] = True
     save_settings()
     ensure_worker(guild.id)
+    warnings = []
+    if DAVEY_SILENT_BUG:
+        warnings.append(
+            "⚠️ davey " + DAVEY_VERSION + " は無音になる組み合わせです。"
+            "/runnerで同じトークンを押して再作成し、davey 0.1系へ入れ直してください"
+        )
+    me_voice = getattr(guild.me, "voice", None)
+    if me_voice is not None:
+        if getattr(me_voice, "mute", False):
+            warnings.append(
+                "⚠️ Botがサーバーミュートされています。管理者にミュート解除を"
+                "お願いしてください（解除されるまで音は出ません）"
+            )
+        if getattr(me_voice, "self_mute", False):
+            warnings.append("⚠️ Botが自分でミュート状態です。/leave → /join し直してください")
+        if getattr(me_voice, "suppress", False):
+            warnings.append(
+                "⚠️ ステージチャンネルで発言が許可されていません。"
+                "モデレーターにスピーカーへ招待してもらってください"
+            )
+            try:
+                await guild.me.request_to_speak()
+            except Exception:
+                pass
     message = (
         "🔊 読み上げを開始します（" + guild.name + " / 🔊" + voice_channel.name
         + " / 💬" + text_channel.name + "）。/leave で退出、/status で状態確認できます"
         + "\n音声まわり: " + audio_diagnostics_text()
+        + "\nまず診断ビープ音、続けてテスト読み上げが流れます"
+        + ("".join("\n" + warning for warning in warnings))
     )
     await announce_status("joined", "🎧 接続しました: " + guild.name
                           + " / 🔊" + voice_channel.name + " / 💬" + text_channel.name
-                          + " ／ " + audio_diagnostics_text())
+                          + " ／ " + audio_diagnostics_text()
+                          + " ／ " + dave_state_text(guild.voice_client)
+                          + (" ／ " + " ".join(warnings) if warnings else ""))
+    await enqueue_beep(guild.id)
     await enqueue_text(guild.id, "読み上げを開始します。テストです")
     return True, message
 
@@ -953,6 +1347,41 @@ async def slash_test(interaction: discord.Interaction):
     )
 
 
+@tree.command(name="beep", description="診断ビープ音を鳴らします（無音の切り分け用）")
+@app_commands.guild_only()
+async def slash_beep(interaction: discord.Interaction):
+    if not interaction.guild.voice_client:
+        await reply(interaction, "先にボイスチャンネルで /join してください")
+        return
+    queued = await enqueue_beep(interaction.guild.id)
+    await reply(
+        interaction,
+        "🔔 診断ビープ音を鳴らします（合成を通らないテスト音・"
+        + dave_state_text(interaction.guild.voice_client) + "）"
+        + ("。ビープが聞こえて /test の声が聞こえない場合は合成側、"
+           "両方聞こえない場合はDAVE・権限・自分の音量設定を確認してください"
+           if queued else "。待ち行列がいっぱいです"),
+    )
+
+
+@tree.command(name="volume", description="音量の表示・変更をします（0.1〜2.0）")
+@app_commands.describe(value="音量（例: 1.5）")
+@app_commands.guild_only()
+async def slash_volume(
+    interaction: discord.Interaction,
+    value: app_commands.Range[float, 0.1, 2.0] = None,
+):
+    settings = get_settings(interaction.guild.id)
+    if value is None:
+        await reply(interaction, "今の音量: " + str(volume_of(settings))
+                    + "（/volume 1.5 で変更。聞こえない場合は自分のDiscordの"
+                    "ユーザー音量設定も確認してください）")
+        return
+    settings["volume"] = float(value)
+    save_settings()
+    await reply(interaction, "音量を " + str(float(value)) + " に変更しました（/beep で確認できます）")
+
+
 @tree.command(name="status", description="動いているか・接続先・待ち行列を確認します")
 @app_commands.guild_only()
 async def slash_status(interaction: discord.Interaction):
@@ -1032,9 +1461,12 @@ async def on_ready():
         + " ／ 声: " + ("VOICEVOX " + VOICEVOX_URL if DEFAULT_ENGINE == "voicevox" else "gTTS（無料）"),
     )
     emit_status(
-        "audio-check" if FFMPEG_PATH and NACL_AVAILABLE else "error",
+        "audio-check" if FFMPEG_PATH and NACL_AVAILABLE and DAVEY_VERSION
+        and not DAVEY_SILENT_BUG else "error",
         "🎧 音声まわり確認: " + audio_diagnostics_text()
-        + ("" if FFMPEG_PATH else "（/runnerで再作成して依存を入れ直してください）"),
+        + " ／ バージョン: " + versions_text()
+        + ("" if FFMPEG_PATH and DAVEY_VERSION and not DAVEY_SILENT_BUG
+           else "（/runnerで同じトークンを押して再作成し、依存を入れ直してください）"),
     )
     for guild in list(client.guilds):
         await sync_slash_commands(guild)
@@ -1145,6 +1577,35 @@ async def on_message(message):
                 )
                 await channel.send("🔊 テスト読み上げをします（"
                                    + audio_diagnostics_text() + "）")
+            return
+
+        if command in ("beep", "ビープ", "診断"):
+            if not message.guild.voice_client:
+                await channel.send("先にボイスチャンネルで /join してください")
+            else:
+                await enqueue_beep(message.guild.id)
+                await channel.send(
+                    "🔔 診断ビープ音を鳴らします（"
+                    + dave_state_text(message.guild.voice_client) + "）"
+                )
+            return
+
+        if command in ("volume", "音量"):
+            if not args:
+                await channel.send("今の音量: " + str(volume_of(settings))
+                                   + "（!volume 1.5 で変更）")
+                return
+            try:
+                volume = float(args[0])
+            except ValueError:
+                await channel.send("音量は数字で指定してください（例: !volume 1.5）")
+                return
+            if volume < 0.1 or volume > 2.0:
+                await channel.send("音量は0.1〜2.0で指定してください")
+                return
+            settings["volume"] = volume
+            save_settings()
+            await channel.send("音量を " + str(volume) + " に変更しました（!beep で確認できます）")
             return
 
         if command in ("status", "状態"):

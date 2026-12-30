@@ -1221,6 +1221,11 @@ function consumeTtsStatusLine(entry, line) {
         queue: num(item && item.queue) || 0,
         speaking: Boolean(item && item.speaking),
         current: str(item && item.current, 80),
+        dave: {
+          protocolVersion: num(item && item.dave && item.dave.protocolVersion),
+          canEncrypt: Boolean(item && item.dave && item.dave.canEncrypt),
+          sessionReady: Boolean(item && item.dave && item.dave.sessionReady),
+        },
       })),
       queueTotal: num(data.queueTotal) || 0,
       speakingCount: num(data.speakingCount) || 0,
@@ -1235,6 +1240,13 @@ function consumeTtsStatusLine(entry, line) {
       },
       opusLoaded: Boolean(data.opusLoaded),
       naclAvailable: data.naclAvailable !== false,
+      versions: {
+        discordPy: str(data.versions && data.versions.discordPy, 20),
+        davey: str(data.versions && data.versions.davey, 20),
+        pynacl: str(data.versions && data.versions.pynacl, 20),
+        aiohttp: str(data.versions && data.versions.aiohttp, 20),
+      },
+      daveyOk: data.daveyOk !== false,
       audio: {
         synthOk: num(data.audio && data.audio.synthOk) || 0,
         synthFail: num(data.audio && data.audio.synthFail) || 0,
@@ -1242,6 +1254,13 @@ function consumeTtsStatusLine(entry, line) {
         playFail: num(data.audio && data.audio.playFail) || 0,
         lastEngine: str(data.audio && data.audio.lastEngine, 30),
         lastAudioBytes: num(data.audio && data.audio.lastAudioBytes) || 0,
+        lastFormat: str(data.audio && data.audio.lastFormat, 40),
+        lastDurationSec: num(data.audio && data.audio.lastDurationSec),
+        lastPackets: num(data.audio && data.audio.lastPackets) || 0,
+        lastPlayBytes: num(data.audio && data.audio.lastPlayBytes) || 0,
+        lastMode: str(data.audio && data.audio.lastMode, 20),
+        lastVolume: num(data.audio && data.audio.lastVolume),
+        lastPlaySec: num(data.audio && data.audio.lastPlaySec),
         lastError: str(data.audio && data.audio.lastError, 300),
       },
       event: str(data.event, 40),
@@ -1610,7 +1629,10 @@ function parsePipDeps(rootDir, script) {
   if (packages.some((pkg) => /^(discord\.py|discord)$/i.test(pkg.name))) {
     warnings.push('discord.py[voice]等のボイス機能にはffmpegも必要です（システムに無い場合は'
       + 'imageio-ffmpegをrequirements.txtに入れると同梱バイナリで再生できます。'
-      + 'libopusが無い環境ではffmpegでOpus変換して再生する方式が確実です）。'
+      + 'libopusが無い環境ではffmpegでOpus変換して再生する方式が確実です。'
+      + 'DAVE（ボイスE2EE）用にdaveyも必要ですが、davey 0.2系＋discord.py 2.7.1は'
+      + '発言マークだけ出て無音になるため、requirements.txtで davey>=0.1.6,<0.2 に'
+      + '固定してください）。'
       + 'VOICEVOXを使う場合はVOICEVOXエンジン（127.0.0.1:50021等）が別途動いている必要があります。'
       + 'このサーバー内ではVOICEVOXは起動しないため、外部サーバーのURLを環境変数VOICEVOX_URLで渡すか、'
       + 'gTTS等の無料TTSへの切り替えを検討してください');
@@ -2823,10 +2845,11 @@ async function createTtsBot(options) {
       installing: installs.has(script.id),
       warning: restarted.ok ? undefined : restarted.error,
       message: restarted.ok
-        ? `読み上げBot「${verified.username}」を最新版（音が出ない問題の修正含む）に更新しました。`
-          + '依存パッケージ（同梱ffmpeg等）の再インストール後に自動で起動します。'
-          + 'Discordで /join するとテスト読み上げが流れ、/test・/status と一覧の状態パネルで'
-          + '音声まわり（ffmpeg・合成成功/失敗）を確認できます'
+        ? `読み上げBot「${verified.username}」を最新版（無音になるdaveyの組み合わせ修正含む）に更新しました。`
+          + '依存パッケージ（davey 0.1系・同梱ffmpeg等）の再インストール後に自動で起動します。'
+          + 'Discordで /join すると診断ビープ音とテスト読み上げが流れ、'
+          + '/beep・/test・/status と一覧の状態パネルで'
+          + '音声まわり（DAVE・ffmpeg・パケット数・合成成功/失敗）を確認できます'
         : `読み上げBot「${verified.username}」を最新版に更新しましたが、再起動できませんでした: ${restarted.error}`,
     };
   }

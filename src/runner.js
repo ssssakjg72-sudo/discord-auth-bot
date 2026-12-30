@@ -188,8 +188,8 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <input type="text" id="sampleVoicevox" placeholder="例: https://your-voicevox.example.com" autocomplete="off">
       <label for="sampleSpeaker">VOICEVOX話者ID（任意。Discordで /voice でも変更できます）</label>
       <input type="text" id="sampleSpeaker" inputmode="numeric" placeholder="例: 1" autocomplete="off">
-      <p class="muted">音声再生には <strong>ffmpeg</strong> が必要です（システムに無くても同梱版 imageio-ffmpeg で再生できます。一覧の状態パネルに ffmpeg・Opus・合成成功/失敗が出ます。音が出ない場合は Discord で <strong>/test</strong> と <strong>/status</strong> を確認してください）。<strong>VOICEVOX</strong> はエンジンが外部サーバーで別途動いている必要があります（このサーバー内では起動しません）。空なら無料TTSの <strong>gTTS</strong> で読み上げます。<br>
-      Discordでの使い方: ボイスチャンネルに入って <strong>/join</strong>（参加）／<strong>/leave</strong>（退出）／<strong>/status</strong>（動いているか確認）／<strong>/help</strong>（コマンド一覧）。自動読み上げ・辞書（/dict add 草 わら）・声の切替（/voice）・速度（/speed）も使えます（!join等の旧コマンドも可）。<br>動いているかは、下の一覧の読み上げBotパネル（⏳起動中→✅待機中→🔊読み上げ中）と、Discord上のBotステータス表示でも分かります。同じトークンで再度押すと最新版に更新して再起動します（コードを編集していた場合は上書きされます）。</p>
+      <p class="muted">音声再生には <strong>ffmpeg</strong> と <strong>davey</strong>（DAVE/E2EE用）が必要です（ffmpegはシステムに無くても同梱版 imageio-ffmpeg で再生できます。davey 0.2系は発言マークだけ出て無音になるため、自動で0.1系に固定して入れます。一覧の状態パネルに ffmpeg・DAVE・バージョン・パケット数・合成成功/失敗が出ます。音が出ない場合は Discord で <strong>/beep</strong>（診断ビープ音）→ <strong>/test</strong> → <strong>/status</strong> の順に確認してください）。<strong>VOICEVOX</strong> はエンジンが外部サーバーで別途動いている必要があります（このサーバー内では起動しません）。空なら無料TTSの <strong>gTTS</strong> で読み上げます。<br>
+      Discordでの使い方: ボイスチャンネルに入って <strong>/join</strong>（参加・診断ビープ音とテスト読み上げが流れます）／<strong>/leave</strong>（退出）／<strong>/status</strong>（動いているか確認）／<strong>/help</strong>（コマンド一覧）。自動読み上げ・辞書（/dict add 草 わら）・声の切替（/voice）・速度（/speed）・音量（/volume）も使えます（!join等の旧コマンドも可）。<br>動いているかは、下の一覧の読み上げBotパネル（⏳起動中→✅待機中→🔊読み上げ中）と、Discord上のBotステータス表示でも分かります。同じトークンで再度押すと最新版に更新して依存を入れ直し、再起動します（コードを編集していた場合は上書きされます）。</p>
       <p><button id="sampleTts" type="button">🔊 トークンで作成して起動</button></p>
       <p id="sampleMsg"></p>
       <div id="sampleResult"></div>
@@ -599,6 +599,12 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
         html += '<div class="sub">🎧 ' + esc(c.guild) + ' / 🔊' + esc(c.voiceChannel || '?')
           + ' / 💬' + esc(c.textChannel || '未設定') + ' / 待ち ' + (c.queue || 0) + '件'
           + (c.speaking ? ' / 🔊読み上げ中「' + esc(c.current || '') + '」' : ' / 💤待機中') + '</div>';
+        if (c.dave && c.dave.protocolVersion) {
+          html += '<div class="sub">' + (c.dave.canEncrypt
+            ? '✅ DAVE暗号化準備OK（v' + c.dave.protocolVersion + '）'
+            : '⚠️ DAVE暗号化準備中（この間は音が聞こえません。少し待つか /leave → /join し直してください）')
+            + '</div>';
+        }
       });
       if (t.ffmpeg || t.audio) {
         var ff = t.ffmpeg && t.ffmpeg.available
@@ -606,13 +612,31 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
           : '❌ ffmpegなし（再作成して依存を入れ直してください）';
         var opus = t.opusLoaded ? '✅ Opusあり' : '⚠️ libopusなし（ffmpegでOpus変換して再生）';
         var nacl = t.naclAvailable === false ? ' ／ ❌ PyNaClなし' : '';
-        html += '<div class="sub">🎧 音声まわり: ' + ff + ' ／ ' + opus + nacl + '</div>';
+        var davey = '';
+        if (t.versions) {
+          davey = t.daveyOk === false
+            ? ' ／ ❌ davey ' + esc(t.versions.davey || 'なし')
+              + '（無音になる組み合わせ。同じトークンで再作成して入れ直してください）'
+            : ' ／ ✅ davey ' + esc(t.versions.davey || '') + '（DAVE対応）';
+        }
+        html += '<div class="sub">🎧 音声まわり: ' + ff + ' ／ ' + opus + nacl + davey + '</div>';
+        if (t.versions) {
+          html += '<div class="sub">バージョン: discord.py ' + esc(t.versions.discordPy || '?')
+            + ' ／ davey ' + esc(t.versions.davey || 'なし')
+            + ' ／ PyNaCl ' + esc(t.versions.pynacl || 'なし') + '</div>';
+        }
         if (t.audio) {
           html += '<div class="sub">🎵 合成 成功' + (t.audio.synthOk || 0) + '回／失敗'
             + (t.audio.synthFail || 0) + '回 ／ 再生 成功' + (t.audio.playOk || 0)
             + '回／失敗' + (t.audio.playFail || 0) + '回'
             + (t.audio.lastEngine ? ' ／ 最終合成: ' + esc(t.audio.lastEngine)
-              + ' ' + (t.audio.lastAudioBytes || 0) + 'バイト' : '') + '</div>';
+              + ' ' + (t.audio.lastAudioBytes || 0) + 'バイト'
+              + (t.audio.lastFormat ? '・' + esc(t.audio.lastFormat) : '')
+              + (t.audio.lastDurationSec != null ? '・約' + t.audio.lastDurationSec + '秒' : '')
+              : '')
+            + (t.audio.lastPackets ? ' ／ 最終再生: ' + t.audio.lastPackets + 'パケット・'
+              + esc(t.audio.lastMode || '') + '方式・音量' + t.audio.lastVolume : '')
+            + '</div>';
           if (t.audio.lastError) {
             html += '<div class="sub" style="color:#d33">⚠️ 最終エラー: '
               + esc(t.audio.lastError) + '</div>';
