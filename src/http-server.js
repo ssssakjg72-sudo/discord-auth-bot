@@ -3,12 +3,14 @@
 const http = require('http');
 const { issueCode, accountAgeDays } = require('./auth-code');
 const { getSettings, isOwnerId } = require('./settings');
+const { handleAdminRoute } = require('./admin');
 
 /**
  * Render無料枠のWebサービスとしてポートを開く簡易HTTPサーバー。
  * - GET  /          : UptimeRobot監視用のヘルスチェック
  * - GET  /auth      : Web認証ページ（Discord公式OAuth → 認証コード表示）
  * - POST /api/issue : アクセストークンをサーバー側で検証して認証コードを発行
+ * - GET  /admin ほか: オーナー専用管理ページ（サイトから /計 の追加稼働。src/admin.js）
  *
  * コード発行をサーバー側で行うので、AUTH_SECRET をWebページに埋め込む必要はない。
  * 別の静的Web認証ページから使う場合は、そのページから POST /api/issue に
@@ -68,6 +70,13 @@ function authPageHtml() {
   var params = new URLSearchParams(location.hash.slice(1));
   var token = params.get('access_token');
   if (!token) return;
+  // 管理ページ（/admin）からのログインは、登録済みの /auth を経由して戻す
+  var oauthState = params.get('state') || '';
+  if (oauthState.indexOf('admin.') === 0) {
+    location.replace('/admin#access_token=' + encodeURIComponent(token)
+      + '&state=' + encodeURIComponent(oauthState));
+    return;
+  }
   history.replaceState(null, '', location.pathname); // トークンをURLから消す
 
   var app = document.getElementById('app');
@@ -173,10 +182,16 @@ async function handleIssue(req, res, onError) {
   });
 }
 
-function startHttpServer({ onError } = {}) {
+function startHttpServer({ onError, client, sendLog } = {}) {
   const port = Number(process.env.PORT || 3000);
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
+    // 管理ページ（オーナー専用）。CORSは付けない（同一オリジンのみ）。
+    if (url.pathname === '/admin' || url.pathname.startsWith('/api/admin/')) {
+      const handled = await handleAdminRoute(req, res, url, { client, sendLog, onError });
+      if (handled) return undefined;
+      return sendJson(res, 404, { ok: false, error: 'not found' });
+    }
     if (req.method === 'OPTIONS') return sendJson(res, 204, {});
     if (url.pathname === '/' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
