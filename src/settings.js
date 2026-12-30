@@ -8,6 +8,8 @@ const path = require('path');
  * Render無料枠は再起動でファイルが消えることがあるため、
  * 環境変数（AUTH_ROLE_ID / AUTH_LOG_CHANNEL_ID / MIN_ACCOUNT_AGE_DAYS）を
  * 既定値として読み、/認証設定 で変更した分は data/settings.json にも残す。
+ * 認証ロールは一度指定すれば保存され以後は指定不要。未設定の場合は
+ * src/auth-role.js が「認証済み」ロールを自動作成してここへ保存する。
  */
 
 const DATA_FILE = path.join(__dirname, '..', 'data', 'settings.json');
@@ -54,10 +56,25 @@ function envNumber(name, fallback) {
     : fallback;
 }
 
+function envRoleId() {
+  const value = String(process.env.AUTH_ROLE_ID || '').trim();
+  if (!value) return null;
+  if (!/^\d{17,20}$/.test(value)) {
+    console.warn('環境変数 AUTH_ROLE_ID がDiscordロールIDの形式ではないため無視します（認証ロールは自動作成されます）。');
+    return null;
+  }
+  return value;
+}
+
 function envDefaults() {
   return {
     ownerId: OWNER_ID,
-    roleId: process.env.AUTH_ROLE_ID || null,
+    // 既定の認証ロール。/認証設定 で指定・保存した分があればそちらが優先される。
+    roleId: envRoleId(),
+    // 自動作成する認証ロールの名前。指定済みロールの名前もここに覚えて、
+    // 削除されたときに同じ名前で作り直す。
+    roleName: String(process.env.AUTH_ROLE_NAME || '').trim().slice(0, 100) || '認証済み',
+    roleAutoCreated: false,
     logChannelId: process.env.AUTH_LOG_CHANNEL_ID || null,
     minAccountAgeDays: envNumber('MIN_ACCOUNT_AGE_DAYS', 7),
     // 嵐（レイド）対策
