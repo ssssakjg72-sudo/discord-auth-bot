@@ -78,6 +78,10 @@ function envDefaults() {
     welcomeChannelId: process.env.WELCOME_CHANNEL_ID || null,
     welcomeMessage: process.env.WELCOME_MESSAGE || null,
     levels: {},
+    // 削除・編集メッセージの記録（管理者のみ閲覧）。記録先未指定なら管理ログへ。
+    messageLogEnabled: envBool('MESSAGE_LOG_ENABLED', true),
+    messageLogChannelId: process.env.MESSAGE_LOG_CHANNEL_ID || null,
+    messageHistory: [],
   };
 }
 
@@ -86,6 +90,8 @@ function getSettings(guildId) {
   const settings = { ...envDefaults(), ...(store[guildId] || {}), ownerId: OWNER_ID };
   if (!Array.isArray(settings.keiEntries)) settings.keiEntries = [];
   if (!settings.levels || typeof settings.levels !== 'object' || Array.isArray(settings.levels)) settings.levels = {};
+  if (!Array.isArray(settings.messageHistory)) settings.messageHistory = [];
+  settings.messageHistory = settings.messageHistory.slice(-50);
   return settings;
 }
 
