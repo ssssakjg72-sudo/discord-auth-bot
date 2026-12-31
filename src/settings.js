@@ -66,6 +66,56 @@ function envRoleId() {
   return value;
 }
 
+function envChannelId(name) {
+  const value = String(process.env[name] || '').trim();
+  if (!value) return null;
+  if (!/^\d{17,20}$/.test(value)) {
+    console.warn(`環境変数 ${name} がDiscordチャンネルIDの形式ではないため無視します（ログチャンネルは自動検出・自動作成されます）。`);
+    return null;
+  }
+  return value;
+}
+
+// 環境変数で明示指定された設定項目。Discord側バックアップからの復旧では
+// これらを上書きしない（環境変数が最優先）。
+const ENV_SPECIFIED = new Set();
+for (const [envName, field] of [
+  ['AUTH_ROLE_ID', 'roleId'],
+  ['AUTH_ROLE_NAME', 'roleName'],
+  ['AUTH_LOG_CHANNEL_ID', 'logChannelId'],
+  ['MIN_ACCOUNT_AGE_DAYS', 'minAccountAgeDays'],
+  ['RAID_ENABLED', 'raidEnabled'],
+  ['RAID_JOIN_THRESHOLD', 'raidJoinThreshold'],
+  ['RAID_WINDOW_SECONDS', 'raidWindowSeconds'],
+  ['RAID_DURATION_MINUTES', 'raidDurationMinutes'],
+  ['RAID_AUTO_KICK_NEW_ACCOUNTS', 'raidAutoKickNewAccounts'],
+  ['RAID_SPAM_ENABLED', 'raidSpamEnabled'],
+  ['SPAM_MESSAGE_LIMIT', 'spamMessageLimit'],
+  ['SPAM_WINDOW_SECONDS', 'spamWindowSeconds'],
+  ['SPAM_MENTION_LIMIT', 'spamMentionLimit'],
+  ['SPAM_TIMEOUT_MINUTES', 'spamTimeoutMinutes'],
+  ['WELCOME_ENABLED', 'welcomeEnabled'],
+  ['WELCOME_CHANNEL_ID', 'welcomeChannelId'],
+  ['WELCOME_MESSAGE', 'welcomeMessage'],
+  ['MESSAGE_LOG_ENABLED', 'messageLogEnabled'],
+  ['MESSAGE_LOG_CHANNEL_ID', 'messageLogChannelId'],
+]) {
+  if (process.env[envName] !== undefined && process.env[envName] !== '') ENV_SPECIFIED.add(field);
+}
+
+// Discord側バックアップ（src/config-backup.js）へ保存する中核設定。
+// これらを変更したら coreUpdatedAt を進め、復旧時の新旧判定に使う。
+const CORE_SETTING_KEYS = new Set([
+  'roleId', 'roleName', 'roleAutoCreated',
+  'logChannelId', 'logChannelName', 'minAccountAgeDays',
+  'raidEnabled', 'raidJoinThreshold', 'raidWindowSeconds', 'raidDurationMinutes',
+  'raidAutoKickNewAccounts', 'raidSpamEnabled',
+  'spamMessageLimit', 'spamWindowSeconds', 'spamMentionLimit', 'spamTimeoutMinutes',
+  'welcomeEnabled', 'welcomeChannelId', 'welcomeMessage',
+  'messageLogEnabled', 'messageLogChannelId', 'messageLogChannelName',
+  'giveaways',
+]);
+
 function envDefaults() {
   return {
     ownerId: OWNER_ID,
@@ -75,7 +125,8 @@ function envDefaults() {
     // 削除されたときに同じ名前で作り直す。
     roleName: String(process.env.AUTH_ROLE_NAME || '').trim().slice(0, 100) || '認証済み',
     roleAutoCreated: false,
-    logChannelId: process.env.AUTH_LOG_CHANNEL_ID || null,
+    logChannelId: envChannelId('AUTH_LOG_CHANNEL_ID'),
+    logChannelName: null,
     minAccountAgeDays: envNumber('MIN_ACCOUNT_AGE_DAYS', 7),
     // 嵐（レイド）対策
     raidEnabled: envBool('RAID_ENABLED', true),
@@ -92,13 +143,19 @@ function envDefaults() {
     keiEntries: [],
     // 便利機能: ウェルカムメッセージとレベル
     welcomeEnabled: envBool('WELCOME_ENABLED', true),
-    welcomeChannelId: process.env.WELCOME_CHANNEL_ID || null,
+    welcomeChannelId: envChannelId('WELCOME_CHANNEL_ID'),
     welcomeMessage: process.env.WELCOME_MESSAGE || null,
     levels: {},
     // 削除・編集メッセージの記録（管理者のみ閲覧）。記録先未指定なら管理ログへ。
+    // 管理ログ自体も未指定なら自動検出・自動作成される（src/auto-setup.js）。
     messageLogEnabled: envBool('MESSAGE_LOG_ENABLED', true),
-    messageLogChannelId: process.env.MESSAGE_LOG_CHANNEL_ID || null,
+    messageLogChannelId: envChannelId('MESSAGE_LOG_CHANNEL_ID'),
+    messageLogChannelName: null,
     messageHistory: [],
+    // プレゼント抽選（ギブアウェイ）。Discord側バックアップにも含める。
+    giveaways: [],
+    // 中核設定を最後に変更した時刻（Discord側バックアップとの新旧判定用）
+    coreUpdatedAt: null,
   };
 }
 
@@ -115,12 +172,14 @@ function buildSettings(guildId) {
     keiEntries: [],
     levels: {},
     messageHistory: [],
+    giveaways: [],
     ...(store[guildId] || {}),
     ownerId: OWNER_ID,
   };
   if (!Array.isArray(settings.keiEntries)) settings.keiEntries = [];
   if (!settings.levels || typeof settings.levels !== 'object' || Array.isArray(settings.levels)) settings.levels = {};
   if (!Array.isArray(settings.messageHistory)) settings.messageHistory = [];
+  if (!Array.isArray(settings.giveaways)) settings.giveaways = [];
   if (settings.messageHistory.length > 50) {
     settings.messageHistory = settings.messageHistory.slice(-50);
   }
@@ -179,8 +238,20 @@ function flushSettings() {
 
 process.once('beforeExit', flushSettings);
 
-function saveSettings(guildId, patch) {
-  store[guildId] = { ...(store[guildId] || {}), ...patch };
+/**
+ * 設定を保存する。中核設定（認証・削除ログ・嵐対策・プレゼント等）を
+ * 変更したときは coreUpdatedAt を進める（Discord側バックアップとの新旧判定用）。
+ * options.preserveCoreUpdatedAt を渡すと、その時刻のまま保存する（復旧時用）。
+ */
+function saveSettings(guildId, patch, options = {}) {
+  const next = { ...(store[guildId] || {}), ...patch };
+  const touchesCore = Object.keys(patch || {}).some((key) => CORE_SETTING_KEYS.has(key));
+  if (options.preserveCoreUpdatedAt !== undefined) {
+    next.coreUpdatedAt = options.preserveCoreUpdatedAt;
+  } else if (touchesCore) {
+    next.coreUpdatedAt = new Date().toISOString();
+  }
+  store[guildId] = next;
   settingsCache.set(guildId, buildSettings(guildId));
   scheduleSave();
   return settingsCache.get(guildId);
@@ -188,4 +259,5 @@ function saveSettings(guildId, patch) {
 
 module.exports = {
   getSettings, saveSettings, flushSettings, OWNER_ID, DEFAULT_OWNER_ID, isOwnerId,
+  CORE_SETTING_KEYS, ENV_SPECIFIED,
 };

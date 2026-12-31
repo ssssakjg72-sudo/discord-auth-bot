@@ -17,7 +17,7 @@ const DATA_FILE = path.join(__dirname, '..', 'data', 'maintenance.json');
 
 /** 停止を選べるカテゴリ。defaultStop は既定で停止にチェックが入るもの。 */
 const MAINTENANCE_CATEGORIES = [
-  { value: 'features', name: '便利コマンド', note: '/ヘルプ /投票 /抽選 /リアクション抽選 /リマインダー /サーバー情報 など', defaultStop: true },
+  { value: 'features', name: '便利コマンド', note: '/ヘルプ /投票 /抽選 /リアクション抽選 /プレゼント作成 /リマインダー /サーバー情報 など（開催中のプレゼント抽選の自動締切・発表は継続）', defaultStop: true },
   { value: 'autoResponse', name: '自動応答', note: 'キーワード応答（禁止ワード・禁止ユーザーは止まりません）', defaultStop: true },
   { value: 'level', name: 'レベル', note: 'XP加算・レベルアップ通知・/レベル /ランク', defaultStop: true },
   { value: 'welcome', name: 'ウェルカム', note: '参加時ウェルカムメッセージ', defaultStop: true },

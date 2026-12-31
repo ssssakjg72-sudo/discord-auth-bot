@@ -20,6 +20,7 @@ const {
   ChannelType,
 } = require('discord.js');
 const { getSettings, saveSettings } = require('./settings');
+const { ensureLogChannel, envSnippet } = require('./auto-setup');
 
 const MAX_HISTORY = 50;
 const MAX_STORED_CONTENT = 1000;
@@ -525,7 +526,9 @@ async function sendEntry(guild, settings, entry, sendLog) {
         err,
       );
     }
-    return false;
+    // 専用記録先が消えた・送れない場合は、管理ログへ自動で戻して記録を止めない
+    saveSettings(guild.id, { messageLogChannelId: null, messageLogChannelName: null });
+    settings = getSettings(guild.id);
   }
   if (typeof sendLog === 'function') return sendLog(guild, settings, embed);
   return false;
@@ -625,10 +628,22 @@ async function handleMessageLogCommand(interaction, ctx) {
     const clear = interaction.options.getBoolean('履歴クリア');
     const patch = {};
     if (enabled !== null) patch.messageLogEnabled = enabled;
-    if (channel) patch.messageLogChannelId = channel.id;
-    if (resetChannel) patch.messageLogChannelId = null;
-    const settings = saveSettings(interaction.guildId, patch);
+    if (channel) {
+      patch.messageLogChannelId = channel.id;
+      patch.messageLogChannelName = channel.name;
+    }
+    if (resetChannel) {
+      patch.messageLogChannelId = null;
+      patch.messageLogChannelName = null;
+    }
+    if (Object.keys(patch).length) saveSettings(interaction.guildId, patch);
     if (clear) clearHistory(interaction.guildId);
+    // 引数なしでもワンタップ: 記録先（管理ログ）を自動検出・自動作成して保存。
+    // 専用記録先が消えていた場合も管理ログへ自動で戻る。
+    await interaction.deferReply({ ephemeral: true });
+    const ensured = await ensureLogChannel(interaction.guild).catch(() => null);
+    const settings = getSettings(interaction.guildId);
+    if (ctx.syncConfig) ctx.syncConfig(interaction.guild);
 
     let permissionNote = '';
     const destinationId = settings.messageLogChannelId || settings.logChannelId;
@@ -655,21 +670,23 @@ async function handleMessageLogCommand(interaction, ctx) {
       }
     }
 
-    await interaction.reply({
-      ephemeral: true,
+    await interaction.editReply({
       content:
-        `削除・編集ログの設定です。\n` +
+        `削除・編集ログの設定です（以後は毎回の設定不要です。再デプロイしてもDiscord側バックアップから自動復旧します）。\n` +
         `・有効: ${settings.messageLogEnabled === false ? 'OFF' : 'ON'}\n` +
         `・記録先: ${
           settings.messageLogChannelId
             ? `<#${settings.messageLogChannelId}>（専用チャンネル）`
             : settings.logChannelId
               ? `<#${settings.logChannelId}>（管理ログ）`
-              : '未設定（/認証設定 のログチャンネル、またはこのコマンドのチャンネル指定が必要です）'
+              : '未設定（Botの「チャンネルの管理」権限を確認してください）'
         }\n` +
         `・保存中の履歴: ${getHistory(interaction.guildId).length}件（直近${MAX_HISTORY}件まで、/削除履歴 で確認）` +
         (clear ? '\n・履歴をクリアしました。' : '') +
-        permissionNote,
+        (ensured && ensured.action === 'created'
+          ? `\n管理ログ <#${ensured.channel.id}> を自動作成して保存しました。` : '') +
+        permissionNote +
+        `\n\n📌 環境変数で固定する場合はRenderへ:\n\`\`\`\n${envSnippet(settings)}\n\`\`\``,
     });
     return true;
   }
