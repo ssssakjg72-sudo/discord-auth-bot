@@ -40,6 +40,16 @@
  *   - 削除・編集されたメッセージを管理ログへ記録し、直近50件を保持
  *   - /削除ログ設定（ON/OFF・記録先）と /削除履歴 は管理者のみ
  *
+ * 設定の自動引き継ぎ・永続化（src/auto-setup.js / src/config-backup.js）:
+ *   - 起動時・参加時に認証ロールと管理ログ（非公開）を自動検出・自動作成
+ *   - 認証・削除ログ・嵐対策の設定とプレゼント抽選は、管理ログの
+ *     ピン留めへバックアップされ、Render再デプロイ後も自動復旧する
+ *   - 環境変数で明示した項目は環境変数が最優先（/認証設定 で貼り付け用表示）
+ *
+ * プレゼント抽選（src/giveaway.js）:
+ *   - /プレゼント作成 で配布内容・締切・当選人数・参加方法（リアクション/ボタン）
+ *   - 締切時刻に自動抽選・当選発表。手動締切・再抽選・キャンセル・参加者確認も可
+ *
  * 参加リクエスト（メンバーシップスクリーニング）について:
  *   DiscordのBot APIではスクリーニングの承認・却下はできない。
  *   そのため「参加は即時（スクリーニング無効）→ Web認証が通った人に自動でロール付与」
@@ -66,7 +76,7 @@ const {
 const { verifyCode, accountAgeDays, accountCreatedAt } = require('./src/auth-code');
 const { randomUUID } = require('crypto');
 const { getSettings, saveSettings, OWNER_ID, isOwnerId } = require('./src/settings');
-const { ensureAuthRole, authRoleActionNote } = require('./src/auth-role');
+const { ensureAuthRole } = require('./src/auth-role');
 const { startHttpServer } = require('./src/http-server');
 const stats = require('./src/stats');
 const {
@@ -98,6 +108,17 @@ const {
   handleMessageDeleteBulk,
   handleMessageUpdate,
 } = require('./src/message-log');
+const {
+  giveawayCommands,
+  handleGiveawayInteraction,
+  restoreGiveaways,
+} = require('./src/giveaway');
+const { ensureGuildSetup, ensureLogChannel, envSnippet } = require('./src/auto-setup');
+const {
+  restoreConfigFromDiscord,
+  syncConfigToDiscord,
+  scheduleConfigSync,
+} = require('./src/config-backup');
 
 const { BOT_TOKEN, CLIENT_ID, GUILD_ID, AUTH_SECRET } = process.env;
 if (!BOT_TOKEN || !CLIENT_ID || !AUTH_SECRET) {
@@ -192,6 +213,7 @@ const commands = [
 ].map((c) => c.toJSON());
 commands.push(...featureCommands);
 commands.push(...messageLogCommands);
+commands.push(...giveawayCommands);
 
 /**
  * スラッシュコマンド登録。
@@ -242,7 +264,19 @@ function authPageUrl() {
   return null;
 }
 
-async function sendLog(guild, settings, embed) {
+/**
+ * 現在の設定をDiscord側（管理ログのピン留め）へバックアップ予約する。
+ * 設定変更・プレゼント参加などのたびに呼んでも、まとめて保存される。
+ */
+function syncGuildConfig(guild) {
+  if (!guild) return;
+  scheduleConfigSync(guild, async () => {
+    const result = await ensureLogChannel(guild);
+    return result.channel;
+  });
+}
+
+async function sendLog(guild, settings, embed, { recovered = false } = {}) {
   if (!guild || !settings) return false;
   // メインのログチャンネル＋ /計 で追加されたログチャンネル全部へ送る。
   const channelIds = [
@@ -251,7 +285,6 @@ async function sendLog(guild, settings, embed) {
       .filter((entry) => entry.type === 'extra_log_channel' && entry.enabled !== false)
       .map((entry) => entry.value),
   ].filter((id, index, list) => id && list.indexOf(id) === index);
-  if (channelIds.length === 0) return false;
 
   // チャンネルはキャッシュ優先（毎回のAPI取得を避ける）。複数宛先は並行送信。
   const results = await Promise.all(channelIds.map(async (channelId) => {
@@ -270,7 +303,18 @@ async function sendLog(guild, settings, embed) {
       return false;
     }
   }));
-  return results.some(Boolean);
+  if (results.some(Boolean)) return true;
+
+  // 送信先未設定・削除済みなら、管理ログを自動検出・自動作成して再送する
+  // （毎回の設定なしでログが止まらないように）。
+  if (!recovered) {
+    const ensured = await ensureLogChannel(guild).catch(() => null);
+    if (ensured && ensured.channel) {
+      syncGuildConfig(guild);
+      return sendLog(guild, getSettings(guild.id), embed, { recovered: true });
+    }
+  }
+  return false;
 }
 
 function truncate(text, maxLength) {
@@ -421,7 +465,8 @@ const client = new Client({
 
 const FEATURE_COMMAND_NAMES = new Set([
   'ヘルプ', 'サーバー情報', 'ユーザー情報', 'お知らせ', '投票',
-  '抽選', 'リアクション抽選', 'リマインダー', 'レベル', 'ランク', 'ウェルカム設定',
+  '抽選', 'リアクション抽選', 'プレゼント作成', 'プレゼント管理',
+  'リマインダー', 'レベル', 'ランク', 'ウェルカム設定',
 ]);
 const LEVEL_COMMAND_NAMES = new Set(['レベル', 'ランク']);
 
@@ -504,19 +549,59 @@ process.on('unhandledRejection', (err) => {
   );
 });
 
+/**
+ * サーバーごとの自動セットアップ＋設定復旧。
+ * 順番: Discord側バックアップから復旧 → 認証ロール・管理ログを自動用意
+ *       → 現在の設定をDiscord側へ保存 → プレゼント抽選タイマー復旧。
+ * 再デプロイで設定ファイルが消えても、設定し直しなしでそのまま使える。
+ */
+async function setupGuild(guild) {
+  try {
+    await restoreConfigFromDiscord(guild);
+  } catch (err) {
+    console.warn(`設定のDiscord側復旧失敗: guild=${guild.id}`, err.message);
+  }
+  const setup = await ensureGuildSetup(guild).catch((err) => {
+    console.warn(`自動セットアップ失敗: guild=${guild.id}`, err.message);
+    return null;
+  });
+  if (setup && setup.logResult && setup.logResult.channel) {
+    await syncConfigToDiscord(guild, setup.logResult.channel).catch(() => null);
+  }
+  restoreGiveaways(client, guild, giveawayCtx());
+  return setup;
+}
+
+function giveawayCtx() {
+  return {
+    canManage,
+    denyIfCannotManage,
+    isOwnerId,
+    syncConfig: syncGuildConfig,
+  };
+}
+
 client.once('ready', async () => {
   stats.markReady();
   console.log(`ログイン完了: ${client.user.tag}（参加サーバー: ${client.guilds.cache.size}件）`);
   // 参加中の全サーバーへギルドコマンドを即時登録（コマンドが出ない問題の対策）
   await registerCommandsEverywhere().catch((err) => console.error('コマンド登録エラー:', err));
+  // 設定復旧・自動セットアップ・プレゼント抽選タイマー復旧（並行）
+  await Promise.all([...client.guilds.cache.values()].map((guild) => setupGuild(guild)));
+  // 設定変更を取りこぼさないよう定期的にDiscord側へ保存する
+  const syncTimer = setInterval(() => {
+    for (const guild of client.guilds.cache.values()) syncGuildConfig(guild);
+  }, 5 * 60 * 1000);
+  if (syncTimer.unref) syncTimer.unref();
 });
 
-// 新しいサーバーに招待されたら、その場でコマンドを即時登録する
+// 新しいサーバーに招待されたら、その場でコマンド登録＋自動セットアップする
 client.on('guildCreate', async (guild) => {
   console.log(`新しいサーバーに参加: ${guild.name} (${guild.id})`);
   await registerCommandsForGuild(guild.id, guild.name).catch((err) =>
     console.error(`コマンド登録失敗: guild=${guild.id}`, err),
   );
+  await setupGuild(guild);
 });
 
 client.on('interactionCreate', async (interaction) => {
@@ -533,11 +618,16 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
+    // ---- プレゼント抽選（/プレゼント作成 /プレゼント管理 /参加ボタン） ----
+    if (await handleGiveawayInteraction(interaction, giveawayCtx())) return;
+
     // ---- 便利機能コマンド（/ヘルプ /投票 /レベル など） ----
     if (await handleFeatureCommand(interaction, { canManage, denyIfCannotManage, isOwnerId })) return;
 
     // ---- 削除・編集ログ（/削除ログ設定 /削除履歴、管理者のみ） ----
-    if (await handleMessageLogCommand(interaction, { canManage, denyIfCannotManage })) return;
+    if (await handleMessageLogCommand(interaction, {
+      canManage, denyIfCannotManage, syncConfig: syncGuildConfig,
+    })) return;
 
     // ---- /認証設定 ----
     if (interaction.isChatInputCommand() && interaction.commandName === '認証設定') {
@@ -554,7 +644,10 @@ client.on('interactionCreate', async (interaction) => {
       }
       await interaction.deferReply({ ephemeral: true });
       const patch = {};
-      if (logChannel) patch.logChannelId = logChannel.id;
+      if (logChannel) {
+        patch.logChannelId = logChannel.id;
+        patch.logChannelName = logChannel.name;
+      }
       if (minDays !== null) patch.minAccountAgeDays = minDays;
       if (role) {
         // 一度指定すれば保存され、以後は指定不要で自動付与される。
@@ -562,21 +655,27 @@ client.on('interactionCreate', async (interaction) => {
         patch.roleName = role.name;
         patch.roleAutoCreated = false;
       }
-      let settings = saveSettings(interaction.guildId, patch);
-      let roleNote = role ? '認証ロールを保存しました。以後は指定不要です。' : '';
-      if (!role) {
-        // 未指定: 保存済み／AUTH_ROLE_ID のロールを使い、無ければ自動作成・削除済みなら作り直す。
-        const ensured = await ensureAuthRole(interaction.guild);
-        settings = ensured.settings;
-        roleNote = authRoleActionNote(ensured) || '保存済みの認証ロールをそのまま使います（指定不要）。';
-      }
+      if (Object.keys(patch).length) saveSettings(interaction.guildId, patch);
+      // 引数なしでもワンタップ: 認証ロール・管理ログを自動用意して保存する。
+      const setup = await ensureGuildSetup(interaction.guild);
+      const settings = setup.settings;
+      syncGuildConfig(interaction.guild);
+      const notes = [
+        role ? '認証ロールを保存しました。以後は指定不要です。' : '',
+        logChannel ? 'ログチャンネルを保存しました。以後は指定不要です。' : '',
+        ...setup.notes,
+      ].filter(Boolean);
       await interaction.editReply({
         content:
-          `設定しました。\n` +
-          `・認証ロール: <@&${settings.roleId}>（${roleNote}）\n` +
-          `・ログチャンネル: ${settings.logChannelId ? `<#${settings.logChannelId}>` : '未設定'}\n` +
-          `・作成日しきい値: ${settings.minAccountAgeDays}日\n\n` +
-          `次に認証用チャンネルで /認証パネル を実行してください。`,
+          `設定しました（以後は毎回の設定不要です。再デプロイしてもDiscord側バックアップから自動復旧します）。\n` +
+          `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定（Botの「ロールの管理」権限を確認）'}\n` +
+          `・ログチャンネル: ${settings.logChannelId ? `<#${settings.logChannelId}>` : '未設定（Botの「チャンネルの管理」権限を確認）'}\n` +
+          `・削除ログ: ${settings.messageLogEnabled === false ? 'OFF' : 'ON'}（記録先: ${settings.messageLogChannelId ? `<#${settings.messageLogChannelId}>` : '管理ログ'}）\n` +
+          `・作成日しきい値: ${settings.minAccountAgeDays}日\n` +
+          (notes.length ? `${notes.join('\n')}\n` : '') +
+          `\n次に認証用チャンネルで /認証パネル を実行してください。\n\n` +
+          `📌 さらに確実に固定したい場合は、Renderの環境変数へ以下を貼ってください（環境変数が最優先です）:\n` +
+          `\`\`\`\n${envSnippet(settings)}\n\`\`\``,
       });
       return;
     }
@@ -599,6 +698,8 @@ client.on('interactionCreate', async (interaction) => {
       if (autoKick !== null) patch.raidAutoKickNewAccounts = autoKick;
       if (spam !== null) patch.raidSpamEnabled = spam;
       const settings = saveSettings(interaction.guildId, patch);
+      // Discord側バックアップへ保存（再デプロイしても設定が変わらない）
+      syncGuildConfig(interaction.guild);
 
       let releaseNote = '';
       if (release) {
@@ -615,7 +716,8 @@ client.on('interactionCreate', async (interaction) => {
           `・新規アカウント自動キック: ${settings.raidAutoKickNewAccounts ? 'ON' : 'OFF'}（作成${settings.minAccountAgeDays}日未満が対象）\n` +
           `・スパム対策: ${settings.raidSpamEnabled ? 'ON' : 'OFF'}（${settings.spamWindowSeconds}秒に${settings.spamMessageLimit}通／メンション${settings.spamMentionLimit}回で削除＋${settings.spamTimeoutMinutes}分タイムアウト）\n` +
           `・現在の状態: ${isRaidActive(interaction.guildId) ? `🚨 嵐モード中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}` +
-          releaseNote,
+          releaseNote +
+          `\n※ 設定はDiscord側にバックアップされ、再デプロイしても自動復旧します。環境変数で固定する場合は /認証設定 の表示を参照してください。`,
       });
       return;
     }
@@ -828,10 +930,13 @@ client.on('interactionCreate', async (interaction) => {
         await interaction.reply({ ephemeral: true, content: 'このコマンドはBotオーナー専用です。' });
         return;
       }
-      const settings = getSettings(interaction.guildId);
+      await interaction.deferReply({ ephemeral: true });
+      // 自動セットアップ＋Discord側バックアップ保存まで済ませてから表示する
+      const setup = await setupGuild(interaction.guild);
+      const settings = setup ? setup.settings : getSettings(interaction.guildId);
       let logNote = settings.logChannelId
-        ? `管理ログチャンネル: <#${settings.logChannelId}>`
-        : '管理ログチャンネル: 未設定（/認証設定 で設定してください）';
+        ? `管理ログチャンネル: <#${settings.logChannelId}>（設定バックアップ: ピン留めに保存済み）`
+        : '管理ログチャンネル: 未設定（Botの「チャンネルの管理」権限を確認してください）';
       if (interaction.options.getBoolean('ログテスト')) {
         const sent = await sendLog(
           interaction.guild,
@@ -846,17 +951,19 @@ client.on('interactionCreate', async (interaction) => {
           ? '\nログテスト: 送信できました。'
           : '\nログテスト: 送信できませんでした。チャンネル設定とBotの閲覧・送信権限を確認してください（詳細はRender Logs）。';
       }
-      await interaction.reply({
-        ephemeral: true,
+      await interaction.editReply({
         content:
           `✅ オーナーとして認識しています。\n` +
           `・オーナーID: ${OWNER_ID}\n` +
-          `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定（/認証パネル 実行時に「認証済み」を自動作成）'}\n` +
+          `・認証ロール: ${settings.roleId ? `<@&${settings.roleId}>` : '未設定（Botの「ロールの管理」権限を確認）'}\n` +
           `・${logNote}\n` +
-          `・嵐モード: ${isRaidActive(interaction.guildId) ? `発動中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}\n` +
+          `・削除ログ: ${settings.messageLogEnabled === false ? 'OFF' : 'ON'}（記録先: ${settings.messageLogChannelId ? `<#${settings.messageLogChannelId}>` : '管理ログ'}）\n` +
+          `・嵐対策: ${settings.raidEnabled === false ? 'OFF' : 'ON'}／嵐モード: ${isRaidActive(interaction.guildId) ? `発動中（残り約${raidRemainingMinutes(interaction.guildId)}分）` : '通常'}\n` +
           `・メンテナンス: ${getMaintenance().enabled ? `ON（停止中: ${getMaintenance().stoppedNames.join('、') || 'なし'}）` : 'OFF（通常運転）'}\n` +
           `・/計 追加データ: 合計${getKeiEntries(settings).length}件（引数なしの /計 で一覧）\n` +
-          '・オーナーは嵐対策・スパム対策・サブ垢チェックの対象外です。',
+          '・オーナーは嵐対策・スパム対策・サブ垢チェックの対象外です。\n\n' +
+          `📌 設定はDiscord側にバックアップされ再デプロイしても復旧します。環境変数で固定する場合はRenderへ:\n` +
+          `\`\`\`\n${envSnippet(settings)}\n\`\`\``,
       });
       return;
     }
@@ -865,9 +972,17 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.isChatInputCommand() && interaction.commandName === '認証パネル') {
       if (await denyIfCannotManage(interaction)) return;
       await interaction.deferReply({ ephemeral: true });
-      // ロール未設定なら「認証済み」を自動作成、削除済みなら作り直してからパネルを置く。
-      const ensured = await ensureAuthRole(interaction.guild);
-      const settings = ensured.settings;
+      // ワンタップで使えるよう、認証ロール・管理ログを自動用意してからパネルを置く。
+      const setup = await ensureGuildSetup(interaction.guild);
+      const ensured = setup.roleResult;
+      if (!ensured || !ensured.role) {
+        await interaction.editReply(
+          '❌ 認証ロールを用意できませんでした。Botに「ロールの管理」権限があるか、Botのロール順位を確認してください。',
+        );
+        return;
+      }
+      const settings = setup.settings;
+      syncGuildConfig(interaction.guild);
       const embed = new EmbedBuilder()
         .setTitle('🔐 アカウント認証')
         .setDescription(
@@ -885,11 +1000,13 @@ client.on('interactionCreate', async (interaction) => {
         new ButtonBuilder().setCustomId('auth_code').setLabel('認証コードを入力').setStyle(ButtonStyle.Success),
       );
       await interaction.channel.send({ embeds: [embed], components: [row] });
-      const roleNote = authRoleActionNote(ensured);
       await interaction.editReply({
         content:
           `認証パネルを投稿しました。付与ロール: <@&${ensured.role.id}>` +
-          (roleNote ? `\n${roleNote}` : '（保存済みロールを使用。指定不要です）'),
+          (setup.notes.length
+            ? `\n${setup.notes.join('\n')}`
+            : '（保存済み設定を使用。毎回の設定は不要です）') +
+          (settings.logChannelId ? `\n管理ログ: <#${settings.logChannelId}>` : ''),
       });
       return;
     }
