@@ -3,7 +3,7 @@
 /**
  * 便利機能コマンド集（認証・嵐対策・/計 とは独立）
  *   /ヘルプ /サーバー情報 /ユーザー情報 /お知らせ /投票 /抽選
- *   /リマインダー /レベル /ランク /ウェルカム設定
+ *   /リアクション抽選 /リマインダー /レベル /ランク /ウェルカム設定
  * レベルとウェルカム設定はサーバーごとの設定（settings.js）に保存する。
  * リマインダーはメモリ内タイマーのため、Bot再起動で消える。
  */
@@ -13,10 +13,13 @@ const {
   EmbedBuilder,
   PermissionFlagsBits,
   ChannelType,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
 } = require('discord.js');
 const { getSettings, saveSettings } = require('./settings');
 const { accountCreatedAt } = require('./auth-code');
-const { isStopped } = require('./maintenance');
+const { isStopped, maintenanceMessage } = require('./maintenance');
 
 const VOTE_EMOJIS = ['1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣'];
 const XP_COOLDOWN_MS = 30 * 1000;
@@ -60,6 +63,39 @@ const featureCommands = [
       o.setName('当選人数').setDescription('当選者の人数（既定1人）').setMinValue(1).setMaxValue(50).setRequired(false),
     )
     .addRoleOption((o) => o.setName('対象ロール').setDescription('このロールの保持者だけから抽選（省略で全員）').setRequired(false)),
+  new SlashCommandBuilder()
+    .setName('リアクション抽選')
+    .setDescription('指定メッセージにリアクションした人から抽選します（管理者のみ）')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addStringOption((o) =>
+      o
+        .setName('メッセージ')
+        .setDescription('メッセージリンク、またはメッセージID（IDのときはこのチャンネル内を探します）')
+        .setRequired(true)
+        .setMaxLength(300),
+    )
+    .addStringOption((o) =>
+      o
+        .setName('絵文字')
+        .setDescription('抽選対象のリアクション絵文字（例: 🎉）。省略時は1種類だけなら自動、複数なら候補を表示')
+        .setRequired(false)
+        .setMaxLength(100),
+    )
+    .addIntegerOption((o) =>
+      o.setName('当選人数').setDescription('当選者の人数（既定1人）').setMinValue(1).setMaxValue(50).setRequired(false),
+    )
+    .addChannelOption((o) =>
+      o
+        .setName('チャンネル')
+        .setDescription('メッセージID指定時の対象チャンネル（省略でこのチャンネル。リンク指定時は不要）')
+        .addChannelTypes(
+          ChannelType.GuildText,
+          ChannelType.GuildAnnouncement,
+          ChannelType.PublicThread,
+          ChannelType.PrivateThread,
+        )
+        .setRequired(false),
+    ),
   new SlashCommandBuilder()
     .setName('リマインダー')
     .setDescription('指定した分後にこのチャンネルでお知らせします')
@@ -163,11 +199,311 @@ function formatDate(date) {
   return date ? date.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' }) : '不明';
 }
 
+/** /抽選 と /リアクション抽選 で共通の抽選（当選人数分だけ部分シャッフル）。 */
+function drawWinners(pool, count, random = Math.random) {
+  const shuffled = [...pool];
+  const winnerCount = Math.min(Math.max(0, count || 0), shuffled.length);
+  for (let i = 0; i < winnerCount; i += 1) {
+    const j = i + Math.floor(random() * (shuffled.length - i));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+  return shuffled.slice(0, winnerCount);
+}
+
+/**
+ * メッセージ指定を解析する。
+ * 対応: メッセージリンク / メッセージID / チャンネルID-メッセージID
+ * IDだけのときは指定チャンネル（なければ実行チャンネル）内を探す。
+ */
+function parseMessageReference(input, { guildId, defaultChannelId, specifiedChannelId } = {}) {
+  const text = String(input || '').trim().replace(/^<|>$/g, '');
+  const link = text.match(
+    /^(?:https?:\/\/)?(?:canary\.|ptb\.)?discord(?:app)?\.com\/channels\/(@me|\d{17,20})\/(\d{17,20})\/(\d{17,20})(?:[/?#].*)?$/i,
+  );
+  if (link) {
+    if (link[1] === '@me') {
+      return { error: 'DMのメッセージからは抽選できません。このサーバーのメッセージリンクを指定してください。' };
+    }
+    if (guildId && link[1] !== guildId) {
+      return { error: '別のサーバーのメッセージです。このサーバーのメッセージリンクを指定してください。' };
+    }
+    return { channelId: link[2], messageId: link[3] };
+  }
+  const pair = text.match(/^(\d{17,20})[-/](\d{17,20})$/);
+  if (pair) return { channelId: pair[1], messageId: pair[2] };
+  if (/^\d{17,20}$/.test(text)) {
+    const channelId = specifiedChannelId || defaultChannelId;
+    if (!channelId) return { error: 'チャンネルを特定できません。メッセージリンクで指定してください。' };
+    return { channelId, messageId: text };
+  }
+  return {
+    error:
+      'メッセージの指定が分かりませんでした。メッセージを右クリック（スマホは長押し）→「メッセージリンクをコピー」で貼るか、メッセージIDを入れてください。',
+  };
+}
+
+/**
+ * 絵文字入力を解析する。
+ * 対応: 🎉 / 1️⃣ / <:名前:ID> / <a:名前:ID> / 名前:ID / カスタム絵文字名
+ * 戻り値: { kind: 'unicode'|'custom', name, id?, api } api はDiscord API用の識別子。
+ */
+function parseEmojiInput(input) {
+  const text = String(input || '').trim();
+  if (!text) return null;
+  const custom = text.match(/^<a?:([^:\s>]{1,64}):(\d{17,20})>$/) || text.match(/^([^:\s]{1,64}):(\d{17,20})$/);
+  if (custom) {
+    return { kind: 'custom', name: custom[1], id: custom[2], api: `${custom[1]}:${custom[2]}` };
+  }
+  if (/^:[^:\s]+:$/.test(text)) {
+    return { error: '`:名前:` 形式では指定できません。実際の絵文字（例: 🎉）かカスタム絵文字そのものを貼ってください。' };
+  }
+  // 「🎉」単体、または先頭に絵文字がある入力は先頭の1文字（結合絵文字含む）を使う
+  let first = text.split(/\s+/)[0];
+  try {
+    const segment = new Intl.Segmenter('ja', { granularity: 'grapheme' }).segment(first);
+    first = [...segment][0]?.segment || first;
+  } catch {
+    // Segmenterが無い環境ではそのまま使う
+  }
+  if (/^[0-9#*]$/.test(first)) {
+    // キーキャップ絵文字（1️⃣ 等）の土台だけの入力。照合時に実物へ寄せる
+    return { kind: 'unicode', name: first, api: first };
+  }
+  if (/^[\p{L}\p{N}_-]{1,64}$/u.test(first) && !/\p{Extended_Pictographic}/u.test(first)) {
+    // カスタム絵文字の名前だけの指定（メッセージのリアクション一覧と照合する）
+    return { kind: 'custom', name: first, id: null, api: null };
+  }
+  return { kind: 'unicode', name: first, api: first };
+}
+
+function emojiDisplay(emoji) {
+  if (!emoji) return '';
+  if (emoji.id) return `<${emoji.animated ? 'a' : ''}:${emoji.name}:${emoji.id}>`;
+  return emoji.name || '';
+}
+
+/** メッセージに付いているリアクション一覧から、指定絵文字に一致するものを探す。 */
+function matchReaction(reactions, parsed) {
+  const list = Array.isArray(reactions) ? reactions : [];
+  if (!parsed) return null;
+  if (parsed.id) {
+    return list.find((r) => r.emoji && r.emoji.id === parsed.id) || null;
+  }
+  if (parsed.kind === 'custom') {
+    const byName = list.filter((r) => r.emoji && r.emoji.id && r.emoji.name === parsed.name);
+    return byName.length === 1 ? byName[0] : null;
+  }
+  const stripVs = (s) => String(s || '').replace(/[\uFE0F\u20E3]/g, '');
+  return (
+    list.find((r) => r.emoji && !r.emoji.id && r.emoji.name === parsed.name)
+    || list.find((r) => r.emoji && !r.emoji.id && stripVs(r.emoji.name) === stripVs(parsed.name))
+    || null
+  );
+}
+
+const REACTION_LOTTERY_MAX_REACTORS = 10000;
+
+/**
+ * リアクションした人を全員取得する（100人ずつページング、重複・Bot除外）。
+ * ReactionManagerのキャッシュは無効化しているため、REST APIで直接取る。
+ */
+async function fetchReactors(client, channelId, messageId, emojiApi) {
+  const byId = new Map();
+  let after = null;
+  let rawCount = 0;
+  let truncated = false;
+  for (;;) {
+    const query = new URLSearchParams({ limit: '100' });
+    if (after) query.set('after', after);
+    const batch = await client.rest.get(
+      `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emojiApi)}`,
+      { query },
+    );
+    const users = Array.isArray(batch) ? batch : [];
+    rawCount += users.length;
+    for (const user of users) {
+      if (!user || !user.id || user.bot) continue; // Bot自身・他のBotは除外
+      if (!byId.has(user.id)) byId.set(user.id, user);
+    }
+    if (users.length < 100) break;
+    after = users[users.length - 1].id;
+    if (rawCount >= REACTION_LOTTERY_MAX_REACTORS) {
+      truncated = true;
+      break;
+    }
+  }
+  return { pool: [...byId.values()], rawCount, truncated };
+}
+
+function reactionLotteryButton(channelId, messageId, emojiApi, count) {
+  const customId = `reaction-lottery:${channelId}:${messageId}:${count}:${encodeURIComponent(emojiApi)}`;
+  if (customId.length > 100) return null;
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(customId)
+      .setLabel('🔁 再抽選')
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+/**
+ * リアクション抽選の本体。成功時は送信ペイロード、失敗時は { error } を返す。
+ * interaction はコマンド／ボタンどちらでもよい（guild・client・user・member を使う）。
+ */
+async function runReactionLottery(interaction, { channelId, messageId, emojiInput, count }) {
+  const guild = interaction.guild;
+  const channel = guild.channels.cache.get(channelId)
+    || await guild.channels.fetch(channelId).catch(() => null);
+  if (!channel || channel.guildId !== guild.id || !channel.isTextBased()) {
+    return { error: 'そのチャンネルが見つかりませんでした。メッセージリンクが正しいか確認してください。' };
+  }
+  const botMember = (guild.members && guild.members.me) || interaction.client.user;
+  const botPerms = channel.permissionsFor(botMember);
+  if (!botPerms || !botPerms.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory])) {
+    return {
+      error:
+        `Botに <#${channel.id}> の「チャンネルを見る」「メッセージ履歴を読む」権限がありません。`
+        + 'チャンネル設定でBotのロールにこの2つを許可してください。',
+    };
+  }
+  // 実行者が見られないチャンネルのリアクション一覧を漏らさない
+  // （管理者権限がある場合はDiscord上も全チャンネル閲覧可なので通す）
+  const isAdmin = interaction.memberPermissions
+    && interaction.memberPermissions.has(PermissionFlagsBits.Administrator);
+  if (!isAdmin && interaction.member) {
+    const memberPerms = channel.permissionsFor(interaction.member);
+    if (!memberPerms || !memberPerms.has(PermissionFlagsBits.ViewChannel)) {
+      return { error: 'そのチャンネルを見る権限がないため、抽選できません。' };
+    }
+  }
+
+  let messageData;
+  try {
+    messageData = await interaction.client.rest.get(`/channels/${channelId}/messages/${messageId}`);
+  } catch (err) {
+    if (err && (err.status === 404 || err.code === 10008)) {
+      return { error: 'そのメッセージが見つかりませんでした。削除されていないか、リンク／IDが正しいか確認してください。' };
+    }
+    if (err && (err.status === 403 || err.code === 50001 || err.code === 50013)) {
+      return { error: 'Botにそのメッセージを見る権限がありません。チャンネルの権限設定を確認してください。' };
+    }
+    throw err;
+  }
+
+  const reactions = Array.isArray(messageData.reactions) ? messageData.reactions : [];
+  const availableText = reactions.length
+    ? reactions.map((r) => `${emojiDisplay(r.emoji)}×${r.count}`).join(' ')
+    : '（リアクションなし）';
+  const parsed = emojiInput ? parseEmojiInput(emojiInput) : null;
+  if (parsed && parsed.error) return { error: parsed.error };
+
+  let target = null;
+  if (parsed) {
+    target = matchReaction(reactions, parsed);
+    if (!target) {
+      // 一覧に無くても、名前:ID 指定ならそのまま試す（キャッシュ遅れ対策）
+      if (parsed.api && parsed.id) {
+        target = { emoji: { id: parsed.id, name: parsed.name, animated: false }, count: 0 };
+      } else {
+        return {
+          error:
+            `そのメッセージに ${emojiInput} のリアクションがありません。\n`
+            + `付いているリアクション: ${availableText}\n`
+            + '絵文字オプションにその絵文字を指定して、もう一度実行してください。',
+        };
+      }
+    }
+  } else if (reactions.length === 1) {
+    target = reactions[0];
+  } else if (reactions.length === 0) {
+    return { error: 'そのメッセージにはまだリアクションがありません。先にリアクションしてもらってください。' };
+  } else {
+    return {
+      error:
+        `リアクションが複数付いています: ${availableText}\n`
+        + '絵文字オプションで、抽選対象の絵文字を指定してください（例: 絵文字:🎉）。',
+    };
+  }
+
+  const emoji = target.emoji;
+  const emojiApi = emoji.id ? `${emoji.name}:${emoji.id}` : emoji.name;
+  const { pool, truncated } = await fetchReactors(interaction.client, channelId, messageId, emojiApi);
+  if (pool.length === 0) {
+    return {
+      error:
+        `${emojiDisplay(emoji)} を押した人の中に抽選対象がいませんでした（Botは除外されます）。`,
+    };
+  }
+
+  const winners = drawWinners(pool, count);
+  const messageUrl = `https://discord.com/channels/${guild.id}/${channelId}/${messageId}`;
+  const notes = [];
+  if (winners.length < count) notes.push(`※ 対象が${pool.length}人のため、当選は${winners.length}人です。`);
+  if (truncated) notes.push(`※ リアクションが多いため、先頭${REACTION_LOTTERY_MAX_REACTORS}人までを対象にしました。`);
+  const button = reactionLotteryButton(channelId, messageId, emojiApi, count);
+  return {
+    payload: {
+      content: `🎉 当選: ${winners.map((u) => `<@${u.id}>`).join(' ')}`,
+      allowedMentions: { users: winners.map((u) => u.id) },
+      embeds: [
+        new EmbedBuilder()
+          .setTitle('🎉 リアクション抽選結果')
+          .setDescription(
+            `対象: [このメッセージ](${messageUrl}) に ${emojiDisplay(emoji)} を押した人（${pool.length}人／Bot・重複除外）\n\n`
+            + winners.map((u, i) => `${i + 1}. <@${u.id}>`).join('\n')
+            + (notes.length ? `\n\n${notes.join('\n')}` : ''),
+          )
+          .setColor(0x57f287)
+          .setFooter({ text: `抽選実行: ${interaction.user.tag}｜再抽選は下のボタン（管理者のみ）` })
+          .setTimestamp(),
+      ],
+      components: button ? [button] : [],
+    },
+  };
+}
+
 /**
  * 便利機能コマンドの処理。処理したら true、関係なければ false。
- * ctx: { canManage(interaction), denyIfCannotManage(interaction) }
+ * ctx: { canManage(interaction), denyIfCannotManage(interaction), isOwnerId?(userId) }
  */
 async function handleFeatureCommand(interaction, ctx) {
+  // リアクション抽選の「再抽選」ボタン（管理者のみ、最新リアクションで抽選し直す）
+  if (interaction.isButton && interaction.isButton()
+    && typeof interaction.customId === 'string'
+    && interaction.customId.startsWith('reaction-lottery:')) {
+    if (!interaction.guild) {
+      await interaction.reply({ ephemeral: true, content: 'サーバー内でのみ実行できます。' });
+      return true;
+    }
+    if (!ctx.canManage(interaction)) {
+      await interaction.reply({ ephemeral: true, content: '再抽選は管理者またはBotオーナーだけが実行できます。' });
+      return true;
+    }
+    const isOwner = ctx.isOwnerId && ctx.isOwnerId(interaction.user.id);
+    if (isStopped('features') && !isOwner) {
+      await interaction.reply({ ephemeral: true, content: maintenanceMessage() });
+      return true;
+    }
+    const parts = interaction.customId.split(':');
+    const channelId = parts[1];
+    const messageId = parts[2];
+    const count = Math.min(50, Math.max(1, parseInt(parts[3], 10) || 1));
+    const emojiApi = decodeURIComponent(parts.slice(4).join(':'));
+    await interaction.deferUpdate();
+    const result = await runReactionLottery(interaction, {
+      channelId,
+      messageId,
+      emojiInput: emojiApi,
+      count,
+    });
+    if (result.error) {
+      await interaction.followUp({ ephemeral: true, content: result.error });
+    } else {
+      await interaction.followUp(result.payload);
+    }
+    return true;
+  }
+
   if (!interaction.isChatInputCommand()) return false;
   const name = interaction.commandName;
 
@@ -193,6 +529,7 @@ async function handleFeatureCommand(interaction, ctx) {
               '`/嵐対策設定` 嵐（レイド）対策の設定',
               '`/お知らせ` Embedお知らせを投稿',
               '`/抽選` メンバーからランダム抽選',
+              '`/リアクション抽選` メッセージにリアクションした人から抽選（リンク／ID＋絵文字＋当選人数）',
               '`/ウェルカム設定` 参加時メッセージの設定',
               '`/削除ログ設定` 削除・編集メッセージ記録の設定',
               '`/削除履歴` 直近の削除・編集履歴を見る',
@@ -325,13 +662,7 @@ async function handleFeatureCommand(interaction, ctx) {
       await interaction.editReply('抽選対象のメンバーがいません。');
       return true;
     }
-    // 当選人数分だけ部分シャッフル（全員分を混ぜない）
-    const winnerCount = Math.min(count, pool.length);
-    for (let i = 0; i < winnerCount; i += 1) {
-      const j = i + Math.floor(Math.random() * (pool.length - i));
-      [pool[i], pool[j]] = [pool[j], pool[i]];
-    }
-    const winners = pool.slice(0, winnerCount);
+    const winners = drawWinners(pool, count);
     await interaction.editReply({
       embeds: [
         new EmbedBuilder()
@@ -344,6 +675,39 @@ async function handleFeatureCommand(interaction, ctx) {
           .setTimestamp(),
       ],
     });
+    return true;
+  }
+
+  if (name === 'リアクション抽選') {
+    if (await ctx.denyIfCannotManage(interaction)) return true;
+    if (!interaction.guild) {
+      await interaction.reply({ ephemeral: true, content: 'サーバー内でのみ実行できます。' });
+      return true;
+    }
+    const specifiedChannel = interaction.options.getChannel('チャンネル');
+    const reference = parseMessageReference(interaction.options.getString('メッセージ'), {
+      guildId: interaction.guild.id,
+      defaultChannelId: interaction.channelId,
+      specifiedChannelId: specifiedChannel ? specifiedChannel.id : null,
+    });
+    if (reference.error) {
+      await interaction.reply({ ephemeral: true, content: reference.error });
+      return true;
+    }
+    const count = interaction.options.getInteger('当選人数') || 1;
+    const emojiInput = interaction.options.getString('絵文字');
+    await interaction.deferReply();
+    const result = await runReactionLottery(interaction, {
+      channelId: reference.channelId,
+      messageId: reference.messageId,
+      emojiInput,
+      count,
+    });
+    if (result.error) {
+      await interaction.editReply({ content: result.error, embeds: [], components: [] });
+    } else {
+      await interaction.editReply(result.payload);
+    }
     return true;
   }
 
@@ -436,4 +800,11 @@ module.exports = {
   handleMessageForLevel,
   handleMemberAddWelcome,
   levelFromXp,
+  // テスト・再利用用
+  drawWinners,
+  parseMessageReference,
+  parseEmojiInput,
+  matchReaction,
+  fetchReactors,
+  runReactionLottery,
 };
