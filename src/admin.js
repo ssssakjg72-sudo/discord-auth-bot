@@ -12,7 +12,11 @@
  * - POST /api/admin/login    : Discordアクセストークンをサーバー側で検証し、
  *                              OWNER_ID と一致した場合だけ短命セッションCookieを発行
  * - POST /api/admin/logout   : セッションCookieを消す
- * - GET  /api/admin/state    : Bot参加サーバー一覧・種類・追加済み一覧（要セッション）
+ * - GET  /api/admin/state    : Bot参加サーバー一覧・種類・追加済み一覧・
+ *                              選択サーバーの認証/嵐対策/削除ログ設定（要セッション）
+ * - POST /api/admin/guild-settings : サーバーごとの認証/嵐対策/削除ログ/ウェルカム設定を
+ *                              即時反映＋Discord側バックアップ保存（要セッション。
+ *                              管理者は自分のサーバーのみ、オーナーは全サーバー）
  * - POST /api/admin/entries  : /計 と同じデータを追加して即時稼働（要セッション）
  * - POST /api/admin/entries/delete : 追加データを取り除く（要セッション）
  * - POST /api/admin/message  : Bot経由でチャンネルへEmbedメッセージ送信（要セッション）
@@ -53,7 +57,9 @@
 const crypto = require('crypto');
 const zlib = require('zlib');
 const { EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-const { getSettings, isOwnerId } = require('./settings');
+const { getSettings, saveSettings, isOwnerId, ENV_SPECIFIED } = require('./settings');
+const { ensureLogChannel } = require('./auto-setup');
+const { syncConfigToDiscord } = require('./config-backup');
 const { getMaintenance, setMaintenance, isStopped, maintenanceMessage } = require('./maintenance');
 const { messageDetails, summarizeMessage } = require('./message-log');
 const { getStats } = require('./stats');
@@ -396,6 +402,269 @@ function entryLabel(guild, entry) {
   return role ? `@${role.name}（${entry.value}）` : `ロールID: ${entry.value}`;
 }
 
+
+// ---------- サーバーごとの設定（認証・嵐対策・削除ログ・ウェルカム） ----------
+// 管理ページから表示・変更できる項目。変更は saveSettings で即時反映され、
+// Discord側バックアップ（管理ログのピン留め）にも保存される。
+// 管理者は自分の管理サーバーのみ、オーナーは全サーバーを変更できる。
+const GUILD_SETTING_FIELDS = [
+  'roleId', 'roleName', 'logChannelId', 'minAccountAgeDays',
+  'raidEnabled', 'raidJoinThreshold', 'raidWindowSeconds', 'raidDurationMinutes',
+  'raidAutoKickNewAccounts', 'raidSpamEnabled',
+  'spamMessageLimit', 'spamWindowSeconds', 'spamMentionLimit', 'spamTimeoutMinutes',
+  'messageLogEnabled', 'messageLogChannelId',
+  'welcomeEnabled', 'welcomeChannelId', 'welcomeMessage',
+];
+const GUILD_SETTING_BOOLS = new Set([
+  'raidEnabled', 'raidAutoKickNewAccounts', 'raidSpamEnabled',
+  'messageLogEnabled', 'welcomeEnabled',
+]);
+// 数値項目の範囲（Discordコマンド側の範囲と揃える）
+const GUILD_SETTING_NUMBERS = {
+  minAccountAgeDays: [0, 365, 'アカウント年齢しきい値（日）'],
+  raidJoinThreshold: [2, 500, '嵐対策の参加人数しきい値'],
+  raidWindowSeconds: [5, 3600, '嵐対策の時間窓（秒）'],
+  raidDurationMinutes: [1, 1440, '嵐モードの継続時間（分）'],
+  spamMessageLimit: [2, 100, 'スパム判定のメッセージ数'],
+  spamWindowSeconds: [1, 300, 'スパム判定の時間窓（秒）'],
+  spamMentionLimit: [1, 50, 'スパム判定のメンション数'],
+  spamTimeoutMinutes: [1, 40320, 'スパム時のタイムアウト（分）'],
+};
+const GUILD_SETTING_CHANNELS = {
+  logChannelId: 'ログチャンネル',
+  messageLogChannelId: '削除ログの記録先',
+  welcomeChannelId: 'ウェルカムチャンネル',
+};
+
+function guildSettingsPayload(guild, settings) {
+  if (!guild || !settings) return null;
+  const values = {};
+  for (const field of GUILD_SETTING_FIELDS) {
+    values[field] = settings[field] === undefined ? null : settings[field];
+  }
+  const warnings = [];
+  const role = settings.roleId && guild.roles.cache
+    ? guild.roles.cache.get(settings.roleId) : null;
+  if (settings.roleId && !role) {
+    warnings.push('認証ロールが見つかりません（削除された可能性があります）。選び直すか、空にして自動作成に戻してください。');
+  } else if (role && role.managed) {
+    warnings.push('認証ロールはBot・連携サービス専用ロールのため付与できません。別のロールを選んでください。');
+  } else if (role) {
+    const me = guild.members && guild.members.me;
+    const myTop = me && me.roles && me.roles.highest;
+    if (myTop && typeof myTop.position === 'number' && typeof role.position === 'number'
+      && myTop.position <= role.position) {
+      warnings.push('Botのロールが認証ロールより下にあるため付与できません。Discordのロール一覧でBotのロールを認証ロールより上へ移動してください。');
+    }
+  }
+  for (const [field, label] of Object.entries(GUILD_SETTING_CHANNELS)) {
+    const channelId = settings[field];
+    if (!channelId) continue;
+    const channel = guild.channels.cache ? guild.channels.cache.get(channelId) : null;
+    if (!channel) {
+      warnings.push(`${label}が見つかりません（削除された可能性があります）。選び直してください。`);
+    } else {
+      const me = guild.members && guild.members.me;
+      const perms = me && channel.permissionsFor ? channel.permissionsFor(me) : null;
+      if (perms && !perms.has([
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.EmbedLinks,
+      ])) {
+        warnings.push(`${label}でBotに「チャンネルを見る／メッセージを送信／埋め込みリンク」権限がありません。`);
+      }
+    }
+  }
+  return {
+    guildId: guild.id,
+    values,
+    // 環境変数で固定中の項目（画面では変更不可として表示する）
+    envLocked: GUILD_SETTING_FIELDS.filter((field) => ENV_SPECIFIED.has(field)),
+    coreUpdatedAt: settings.coreUpdatedAt || null,
+    warnings,
+  };
+}
+
+async function fetchGuildRole(guild, roleId) {
+  if (guild.roles.cache && guild.roles.cache.get(roleId)) return guild.roles.cache.get(roleId);
+  if (guild.roles.fetch) return guild.roles.fetch(roleId).catch(() => null);
+  return null;
+}
+
+async function fetchGuildChannel(guild, channelId) {
+  if (guild.channels.cache && guild.channels.cache.get(channelId)) {
+    return guild.channels.cache.get(channelId);
+  }
+  if (guild.channels.fetch) return guild.channels.fetch(channelId).catch(() => null);
+  return null;
+}
+
+/**
+ * 入力された設定を検証して保存用パッチに変換する。
+ * 戻り値: { patch } / { error }
+ */
+async function parseGuildSettingsPatch(guild, input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { error: '設定の形式が正しくありません' };
+  }
+  const patch = {};
+  for (const field of GUILD_SETTING_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(input, field)) continue;
+    const raw = input[field];
+    if (ENV_SPECIFIED.has(field)) {
+      const current = getSettings(guild.id)[field];
+      const same = String(raw ?? '') === String(current ?? '');
+      if (!same) {
+        return { error: `「${field}」はRenderの環境変数で固定されているため、管理ページからは変更できません（環境変数を変更してください）` };
+      }
+      continue;
+    }
+    if (GUILD_SETTING_BOOLS.has(field)) {
+      if (typeof raw !== 'boolean') return { error: `「${field}」はON/OFFで指定してください` };
+      patch[field] = raw;
+    } else if (GUILD_SETTING_NUMBERS[field]) {
+      const [min, max, label] = GUILD_SETTING_NUMBERS[field];
+      const value = Number(raw);
+      if (!Number.isInteger(value) || value < min || value > max) {
+        return { error: `${label}は${min}〜${max}の整数で指定してください` };
+      }
+      patch[field] = value;
+    } else if (field === 'roleId') {
+      const roleId = String(raw ?? '').trim();
+      if (!roleId) {
+        // 空 = 自動作成に戻す（次回パネル/認証時に「認証済み」等を作り直す）
+        patch.roleId = null;
+        patch.roleAutoCreated = false;
+      } else {
+        if (!/^\d{17,20}$/.test(roleId)) return { error: '認証ロールの形式が正しくありません' };
+        const role = await fetchGuildRole(guild, roleId);
+        if (!role) return { error: 'その認証ロールがこのサーバーに見つかりません' };
+        if (role.id === guild.id) return { error: '@everyone は認証ロールに指定できません' };
+        if (role.managed) return { error: 'Botや連携サービス専用のロールは認証ロールに指定できません' };
+        const me = guild.members && guild.members.me;
+        const myTop = me && me.roles && me.roles.highest;
+        if (myTop && typeof myTop.position === 'number' && typeof role.position === 'number'
+          && myTop.position <= role.position) {
+          return { error: 'Botのロールがそのロールより下にあるため付与できません。Discordのロール一覧でBotのロールを上へ移動してから選び直してください' };
+        }
+        patch.roleId = role.id;
+        patch.roleName = role.name;
+        patch.roleAutoCreated = false;
+      }
+    } else if (GUILD_SETTING_CHANNELS[field]) {
+      const label = GUILD_SETTING_CHANNELS[field];
+      const channelId = String(raw ?? '').trim();
+      if (!channelId) {
+        patch[field] = null;
+        if (field === 'logChannelId') patch.logChannelName = null;
+        if (field === 'messageLogChannelId') patch.messageLogChannelName = null;
+      } else {
+        if (!/^\d{17,20}$/.test(channelId)) return { error: `${label}の形式が正しくありません` };
+        const channel = await fetchGuildChannel(guild, channelId);
+        if (!channel || !(channel.isTextBased && channel.isTextBased())
+          || typeof channel.send !== 'function') {
+          return { error: `その${label}（テキストチャンネル）がこのサーバーに見つかりません` };
+        }
+        const me = guild.members && guild.members.me;
+        const perms = me && channel.permissionsFor ? channel.permissionsFor(me) : null;
+        if (perms && !perms.has([
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.EmbedLinks,
+        ])) {
+          return { error: `${label}でBotに「チャンネルを見る／メッセージを送信／埋め込みリンク」権限がありません。権限を付けてから選び直してください` };
+        }
+        patch[field] = channel.id;
+        if (field === 'logChannelId') patch.logChannelName = channel.name;
+        if (field === 'messageLogChannelId') patch.messageLogChannelName = channel.name;
+      }
+    } else if (field === 'roleName') {
+      const name = String(raw ?? '').trim();
+      if (!name || name.length > 100) return { error: '自動作成する認証ロール名は1〜100文字で指定してください' };
+      patch.roleName = name;
+    } else if (field === 'welcomeMessage') {
+      const message = String(raw ?? '').trim();
+      if (message.length > 1000) return { error: 'ウェルカムメッセージは1000文字以内で指定してください' };
+      patch.welcomeMessage = message || null;
+    }
+  }
+  if (Object.keys(patch).length === 0) return { error: '変更する設定がありません' };
+  return { patch };
+}
+
+async function handleGuildSettings(req, res, deps) {
+  if (!csrfOk(req)) return sendAdminJson(res, 403, { ok: false, error: '不正なリクエストです' });
+  const session = requireSession(req, res);
+  if (!session) return undefined;
+  const parsed = await readJsonBody(req);
+  if (!parsed) return sendAdminJson(res, 400, { ok: false, error: 'リクエスト形式が正しくありません' });
+  const guild = deps.client ? deps.client.guilds.cache.get(String(parsed.guildId || '')) : null;
+  if (!guild) return sendAdminJson(res, 400, { ok: false, error: 'サーバーを選んでください（Botが参加しているサーバーのみ）' });
+  // 管理者は自分のサーバーのみ、オーナーは全サーバー（権限は変更のたびに再確認）
+  if (!isOwnerId(session.uid) && !await canManageGuild(deps.client, guild, session.uid)) {
+    return sendAdminJson(res, 403, {
+      ok: false,
+      error: 'このサーバーの設定は、あなたが管理者（Administrator）またはサーバーオーナーの場合だけ変更できます',
+    });
+  }
+  const { patch, error } = await parseGuildSettingsPatch(guild, parsed.settings);
+  if (error) return sendAdminJson(res, 400, { ok: false, error });
+
+  const before = getSettings(guild.id);
+  const changed = Object.keys(patch).filter(
+    (field) => String(before[field] ?? '') !== String(patch[field] ?? ''),
+  );
+  const settings = saveSettings(guild.id, patch); // 即時反映
+
+  // Discord側バックアップ（管理ログのピン留め）へ保存する。
+  // ログチャンネルを空に戻した場合は自動検出・自動作成してそこへ保存する。
+  let backup = { synced: false, reason: 'not-run' };
+  try {
+    if (deps.syncGuildConfig) {
+      await deps.syncGuildConfig(guild);
+      backup = { synced: true, scheduled: true };
+    } else {
+      const ensured = await ensureLogChannel(guild).catch(() => null);
+      backup = await syncConfigToDiscord(guild, ensured && ensured.channel);
+    }
+  } catch (err) {
+    backup = { synced: false, reason: 'error' };
+    console.warn(`管理ページからの設定バックアップ保存失敗: guild=${guild.id}`, err.message);
+  }
+
+  if (deps.sendLog) {
+    await deps.sendLog(
+      guild,
+      getSettings(guild.id),
+      new EmbedBuilder()
+        .setTitle('⚙️ サーバー設定を変更（管理ページから）')
+        .setColor(0x5865f2)
+        .setDescription(
+          `実行: <@${session.uid}>（${session.name || '管理者'}）\n`
+          + `変更項目: ${changed.length ? changed.join('、') : 'なし（同じ値で保存）'}\n`
+          + `Discord側バックアップ: ${backup.synced ? '保存済み' : '保存できませんでした（管理ログの権限を確認）'}`,
+        )
+        .setTimestamp(),
+    ).catch((err) => console.error('設定変更のログ送信に失敗:', err));
+  }
+
+  const adminIds = await adminGuildIds(deps.client, session.uid);
+  return sendAdminJson(res, 200, {
+    ok: true,
+    message: backup.synced
+      ? '✅ 設定を保存して即時反映しました。Discord側バックアップにも保存済みなので、再デプロイしても変わりません。'
+      : '✅ 設定を保存して即時反映しました。ただしDiscord側バックアップへ保存できませんでした。Botに管理ログへの送信・ピン留め権限があるか確認してください。',
+    changed,
+    backup: { synced: Boolean(backup.synced), reason: backup.reason || null },
+    guildSettings: guildSettingsPayload(guild, getSettings(guild.id)),
+    state: statePayload(deps.client, guild.id, {
+      ...session,
+      sendGuilds: adminIds,
+      ...(!isOwnerId(session.uid) ? { guilds: adminIds } : {}),
+    }),
+  });
+}
+
 function statePayload(client, guildId, session = null) {
   const owner = session ? isOwnerId(session.uid) : true;
   const allowed = session && Array.isArray(session.guilds) ? new Set(session.guilds) : null;
@@ -477,6 +746,8 @@ function statePayload(client, guildId, session = null) {
       },
     } : {}),
     maintenance: getMaintenance(),
+    // 選択サーバーの認証・嵐対策・削除ログ等の設定（表示・変更用）
+    guildSettings: guild ? guildSettingsPayload(guild, settings) : null,
     // 選択肢が空のときに画面へ理由を出すための情報
     botGuildCount: client && client.guilds ? client.guilds.cache.size : 0,
     counts: keiCounts(entries),
@@ -1162,7 +1433,7 @@ function buildAdminPageHtml() {
   h1{font-size:21px;margin:0 0 8px} h2{font-size:17px;margin:0 0 12px}
   .muted{color:var(--muted);font-size:13px;line-height:1.7}
   label{display:block;font-size:13px;color:var(--muted);margin:14px 0 6px;font-weight:600}
-  select,input[type="text"],input[type="file"],textarea{display:block;width:100%;max-width:100%;min-width:0;padding:12px 14px;border-radius:14px;border:1.5px solid var(--border);background:var(--input);color:var(--text);font-size:16px;text-overflow:ellipsis;transition:border-color .15s,box-shadow .15s}
+  select,input[type="text"],input[type="number"],input[type="file"],textarea{display:block;width:100%;max-width:100%;min-width:0;padding:12px 14px;border-radius:14px;border:1.5px solid var(--border);background:var(--input);color:var(--text);font-size:16px;text-overflow:ellipsis;transition:border-color .15s,box-shadow .15s}
   select:focus,input:focus,textarea:focus{outline:none;border-color:var(--accent2);box-shadow:0 0 0 4px rgba(0,168,252,.22)}
   textarea{resize:vertical;min-height:120px;line-height:1.6}
   button,a.btn{display:inline-block;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:0;border-radius:999px;padding:13px 22px;font-size:16px;font-weight:700;cursor:pointer;text-decoration:none;white-space:nowrap;box-shadow:0 8px 20px rgba(88,101,242,.35);transition:transform .12s,filter .12s}
@@ -1179,7 +1450,7 @@ function buildAdminPageHtml() {
   .badge.on{background:linear-gradient(135deg,#248046,#2ecc71)} .badge.public{background:linear-gradient(135deg,#b25e09,#f0b232)}
   .badge.delete{background:#da373c}.badge.edit{background:#b58900}.badge.bot{background:var(--accent)}
   .ok{color:var(--ok)} .err{color:var(--err)}
-  #msg,#msg2,#msg3,#msg4,#msg5{white-space:pre-wrap;font-size:14px;line-height:1.6}
+  #msg,#msg2,#msg3,#msg4,#msg5,#msg6{white-space:pre-wrap;font-size:14px;line-height:1.6}
   .statgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:12px 0}
   .stat{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:14px;min-width:0}
   .stat .label{color:var(--muted);font-size:12px}.stat .value{font-size:20px;font-weight:800;margin-top:2px;overflow-wrap:anywhere}.stat .sub{color:var(--muted);font-size:12px;margin-top:2px}
@@ -1209,10 +1480,13 @@ function buildAdminPageHtml() {
   .dropzone .big{font-size:34px;line-height:1}.dropzone input[type="file"]{display:none}
   .preview{margin-top:12px}.preview iframe{width:100%;height:320px;border:1px solid var(--border);border-radius:16px;background:#fff}
   .preview pre{background:#0a0f24;color:#d7e3ff;border-radius:16px;padding:14px;max-height:280px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}
+  .settingsgrid{display:grid;grid-template-columns:1fr;gap:0 18px}
+  @media(min-width:700px){.settingsgrid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+  .settingsgrid h3{grid-column:1/-1;margin:18px 0 2px;font-size:15px}
   .themebar{display:flex;justify-content:flex-end;margin-bottom:12px}
   @media (max-width:520px){body{padding:14px 10px 36px}.card{padding:16px;border-radius:18px}button,a.btn{max-width:100%}.hero h1{font-size:22px}}
 
-  @media(min-width:900px){body{padding:40px 24px}.wrap{max-width:1020px}#main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}#main[hidden]{display:none!important}#main .card{margin-bottom:0}#messageCard,#maintenanceCard,#logCard,#ownerGuildsCard,#statusCard{grid-column:1/-1}}
+  @media(min-width:900px){body{padding:40px 24px}.wrap{max-width:1020px}#main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}#main[hidden]{display:none!important}#main .card{margin-bottom:0}#messageCard,#maintenanceCard,#logCard,#ownerGuildsCard,#statusCard,#guildSettingsCard{grid-column:1/-1}}
 </style>
 
 <script>
@@ -1267,13 +1541,52 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       <p><button id="add">追加して稼働させる</button></p>
       <p id="msg2"></p>
       </div>
-      <p class="muted" id="adminNote" hidden>サーバー管理者としてログイン中です。/計 の追加はオーナー専用のため、下の「メッセージ送信」だけ使えます。</p>
+      <p class="muted" id="adminNote" hidden>サーバー管理者としてログイン中です。/計 の追加はオーナー専用ですが、自分のサーバーの設定変更・メッセージ送信・ログ閲覧は使えます。</p>
     </div>
     <div class="card" id="listCard">
       <div class="row"><h2 class="grow" style="margin:0">追加済み一覧</h2>
       <button class="sub" id="reload">更新</button></div>
       <p class="muted" id="total"></p>
       <div id="list"></div>
+    </div>
+
+    <div class="card" id="guildSettingsCard">
+      <h2>⚙️ サーバーごとの設定（認証・荒らし対策・削除ログ）</h2>
+      <p class="muted">上で選んだサーバーの設定です。保存すると即時反映され、Discord側バックアップ（管理ログのピン留め）にも保存されるので、再デプロイしても変わりません。管理者は自分のサーバーだけ、オーナーは全サーバーを変更できます。</p>
+      <div class="alert" id="gsWarnings" hidden></div>
+      <p class="muted" id="gsEnvNote" hidden></p>
+      <div class="settingsgrid" id="gsForm">
+        <h3>🔐 認証</h3>
+        <div><label for="gs_roleId">認証ロール（空＝自動作成）</label><select id="gs_roleId"></select></div>
+        <div><label for="gs_roleName">自動作成する認証ロール名</label><input type="text" id="gs_roleName" maxlength="100" autocomplete="off"></div>
+        <div><label for="gs_logChannelId">ログチャンネル（空＝自動検出・自動作成）</label><select id="gs_logChannelId"></select></div>
+        <div><label for="gs_minAccountAgeDays">アカウント年齢しきい値（日・0〜365）</label><input type="number" id="gs_minAccountAgeDays" min="0" max="365" step="1"></div>
+
+        <h3>🌀 荒らし対策（嵐対策）</h3>
+        <label class="check"><input type="checkbox" id="gs_raidEnabled"><span>嵐対策を有効にする</span></label>
+        <label class="check"><input type="checkbox" id="gs_raidAutoKickNewAccounts"><span>新規アカウントを自動キック（年齢しきい値未満）</span></label>
+        <div><label for="gs_raidJoinThreshold">参加人数しきい値（2〜500人）</label><input type="number" id="gs_raidJoinThreshold" min="2" max="500" step="1"></div>
+        <div><label for="gs_raidWindowSeconds">参加ラッシュの時間窓（秒・5〜3600）</label><input type="number" id="gs_raidWindowSeconds" min="5" max="3600" step="1"></div>
+        <div><label for="gs_raidDurationMinutes">嵐モードの継続時間（分・1〜1440）</label><input type="number" id="gs_raidDurationMinutes" min="1" max="1440" step="1"></div>
+        <label class="check"><input type="checkbox" id="gs_raidSpamEnabled"><span>スパム対策を有効にする</span></label>
+        <div><label for="gs_spamMessageLimit">スパム判定メッセージ数（2〜100通）</label><input type="number" id="gs_spamMessageLimit" min="2" max="100" step="1"></div>
+        <div><label for="gs_spamWindowSeconds">スパム判定の時間窓（秒・1〜300）</label><input type="number" id="gs_spamWindowSeconds" min="1" max="300" step="1"></div>
+        <div><label for="gs_spamMentionLimit">スパム判定メンション数（1〜50回）</label><input type="number" id="gs_spamMentionLimit" min="1" max="50" step="1"></div>
+        <div><label for="gs_spamTimeoutMinutes">スパム時のタイムアウト（分・1〜40320）</label><input type="number" id="gs_spamTimeoutMinutes" min="1" max="40320" step="1"></div>
+
+        <h3>🗑️ 削除ログ</h3>
+        <label class="check"><input type="checkbox" id="gs_messageLogEnabled"><span>削除・編集メッセージを記録する</span></label>
+        <div><label for="gs_messageLogChannelId">削除ログの記録先（空＝管理ログ）</label><select id="gs_messageLogChannelId"></select></div>
+
+        <h3>👋 ウェルカム</h3>
+        <label class="check"><input type="checkbox" id="gs_welcomeEnabled"><span>ウェルカムメッセージを有効にする</span></label>
+        <div><label for="gs_welcomeChannelId">ウェルカムチャンネル（空＝自動）</label><select id="gs_welcomeChannelId"></select></div>
+        <div style="grid-column:1/-1"><label for="gs_welcomeMessage">ウェルカムメッセージ（空＝既定文。{user} {server} {count} が使えます）</label>
+        <textarea id="gs_welcomeMessage" maxlength="1000" style="min-height:70px"></textarea></div>
+      </div>
+      <p class="row"><button id="gsSave">このサーバーの設定を保存</button>
+      <button class="sub" id="gsReload">設定を読み直す</button></p>
+      <p id="msg6"></p>
     </div>
     <div class="card" id="ownerGuildsCard" hidden>
       <h2>🌐 Botの参加サーバー一覧（オーナー専用）</h2>
@@ -1606,6 +1919,7 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       noChannel.hidden = true;
     }
     renderMaintenance();
+    renderGuildSettings();
     renderOwnerGuilds();
     renderLogChannels();
 
@@ -1635,6 +1949,127 @@ var next=cur==='light'?'dark':'light';document.documentElement.dataset.theme=nex
       btn.onclick = function () { removeEntry(Number(btn.getAttribute('data-del'))); };
     });
   }
+
+
+  // ---- サーバーごとの設定（認証・荒らし対策・削除ログ） ----
+  var gsDirty = false;
+  var gsGuildId = null;
+  var GS_BOOLS = ['raidEnabled', 'raidAutoKickNewAccounts', 'raidSpamEnabled', 'messageLogEnabled', 'welcomeEnabled'];
+  var GS_NUMBERS = ['minAccountAgeDays', 'raidJoinThreshold', 'raidWindowSeconds', 'raidDurationMinutes',
+    'spamMessageLimit', 'spamWindowSeconds', 'spamMentionLimit', 'spamTimeoutMinutes'];
+  var GS_CHANNELS = {
+    logChannelId: '（自動検出・自動作成）',
+    messageLogChannelId: '（管理ログに記録）',
+    welcomeChannelId: '（自動）',
+  };
+  function gsEl(field) { return document.getElementById('gs_' + field); }
+  function renderGuildSettings(force) {
+    var card = document.getElementById('guildSettingsCard');
+    var gs = state && state.guildSettings;
+    if (!gs || !state.guildId) { card.hidden = true; return; }
+    card.hidden = false;
+    // 編集中（未保存）の入力を、自動更新や他操作の再描画で消さない
+    if (!force && gsDirty && gsGuildId === state.guildId) return;
+    gsGuildId = state.guildId;
+    gsDirty = false;
+    var v = gs.values || {};
+    var locked = {};
+    (gs.envLocked || []).forEach(function (f) { locked[f] = true; });
+
+    var roleSel = gsEl('roleId');
+    roleSel.innerHTML = '<option value="">（自動作成: ' + esc(v.roleName || '認証済み') + '）</option>'
+      + state.roles.map(function (r) {
+          return '<option value="' + esc(r.id) + '"' + (r.managed ? ' disabled' : '') + '>'
+            + '@' + esc(r.name) + (r.managed ? '（Bot専用・指定不可）' : '') + '</option>';
+        }).join('');
+    roleSel.value = v.roleId || '';
+    if (v.roleId && roleSel.value !== v.roleId) {
+      roleSel.innerHTML += '<option value="' + esc(v.roleId) + '">（見つからないロール: ' + esc(v.roleId) + '）</option>';
+      roleSel.value = v.roleId;
+    }
+    Object.keys(GS_CHANNELS).forEach(function (field) {
+      var sel = gsEl(field);
+      sel.innerHTML = '<option value="">' + esc(GS_CHANNELS[field]) + '</option>'
+        + state.channels.map(function (c) {
+            return '<option value="' + esc(c.id) + '"' + (c.canSend ? '' : ' disabled') + '>'
+              + esc(c.name) + (c.canSend ? '' : '（Bot送信権限なし）') + '</option>';
+          }).join('');
+      sel.value = v[field] || '';
+      if (v[field] && sel.value !== v[field]) {
+        sel.innerHTML += '<option value="' + esc(v[field]) + '">（見つからないチャンネル: ' + esc(v[field]) + '）</option>';
+        sel.value = v[field];
+      }
+    });
+    GS_BOOLS.forEach(function (f) { gsEl(f).checked = v[f] !== false && v[f] !== null ? Boolean(v[f]) : f === 'raidAutoKickNewAccounts' ? false : true; });
+    // 既定OFFの自動キックだけは値そのまま、それ以外は未設定をON扱いにする
+    gsEl('raidAutoKickNewAccounts').checked = Boolean(v.raidAutoKickNewAccounts);
+    GS_NUMBERS.forEach(function (f) { gsEl(f).value = v[f] == null ? '' : v[f]; });
+    gsEl('roleName').value = v.roleName || '';
+    gsEl('welcomeMessage').value = v.welcomeMessage || '';
+
+    ['roleId', 'roleName', 'logChannelId', 'messageLogChannelId', 'welcomeChannelId', 'welcomeMessage']
+      .concat(GS_BOOLS, GS_NUMBERS).forEach(function (f) {
+        var el = gsEl(f);
+        if (el) el.disabled = Boolean(locked[f]);
+      });
+    var envNote = document.getElementById('gsEnvNote');
+    if (gs.envLocked && gs.envLocked.length) {
+      envNote.hidden = false;
+      envNote.textContent = '🔒 環境変数で固定中のため変更できない項目: ' + gs.envLocked.join('、')
+        + '（Renderの環境変数を変更してください）';
+    } else envNote.hidden = true;
+    var warn = document.getElementById('gsWarnings');
+    if (gs.warnings && gs.warnings.length) {
+      warn.hidden = false;
+      warn.textContent = '⚠️ ' + gs.warnings.join('\\n⚠️ ');
+      warn.style.whiteSpace = 'pre-wrap';
+    } else warn.hidden = true;
+    document.getElementById('gsSave').disabled = false;
+  }
+  document.getElementById('gsForm').addEventListener('input', function () { gsDirty = true; });
+  document.getElementById('gsForm').addEventListener('change', function () { gsDirty = true; });
+  document.getElementById('gsReload').onclick = function () {
+    gsDirty = false;
+    loadState(guildSel.value);
+  };
+  document.getElementById('gsSave').onclick = function () {
+    var msg6 = document.getElementById('msg6');
+    if (!state || !state.guildId) { show(msg6, 'サーバーを選んでください', false); return; }
+    var settings = {
+      roleId: gsEl('roleId').value,
+      roleName: gsEl('roleName').value.trim(),
+      logChannelId: gsEl('logChannelId').value,
+      messageLogChannelId: gsEl('messageLogChannelId').value,
+      welcomeChannelId: gsEl('welcomeChannelId').value,
+      welcomeMessage: gsEl('welcomeMessage').value.trim(),
+    };
+    GS_BOOLS.forEach(function (f) { settings[f] = gsEl(f).checked; });
+    for (var i = 0; i < GS_NUMBERS.length; i++) {
+      var f = GS_NUMBERS[i];
+      var raw = gsEl(f).value;
+      if (raw === '' || isNaN(Number(raw))) {
+        show(msg6, '数値の項目をすべて入力してください（空欄があります）', false);
+        gsEl(f).focus();
+        return;
+      }
+      settings[f] = Number(raw);
+    }
+    var btn = document.getElementById('gsSave');
+    btn.disabled = true;
+    api('/api/admin/guild-settings', {
+      method: 'POST',
+      body: JSON.stringify({ guildId: state.guildId, settings: settings }),
+    }).then(function (r) {
+      btn.disabled = false;
+      if (!r.data.ok) { show(msg6, r.data.error || '保存できませんでした', false); return; }
+      gsDirty = false;
+      if (r.data.state) { state = r.data.state; render(); renderGuildSettings(true); }
+      show(msg6, r.data.message, true);
+    }).catch(function () {
+      btn.disabled = false;
+      show(msg6, '通信エラー。保存できたか分からないため、「設定を読み直す」で確認してください。', false);
+    });
+  };
 
   // ---- 参加サーバー一覧（オーナー専用。APIもオーナー以外には返さない） ----
   function renderOwnerGuilds() {
@@ -2213,6 +2648,10 @@ async function handleAdminRoute(req, res, url, deps = {}) {
       await handleSendMessage(req, res, deps, { requireReply: true });
       return true;
     }
+    if (url.pathname === '/api/admin/guild-settings' && req.method === 'POST') {
+      await handleGuildSettings(req, res, deps);
+      return true;
+    }
     if (url.pathname === '/api/admin/maintenance' && req.method === 'POST') {
       await handleMaintenance(req, res, deps);
       return true;
@@ -2311,5 +2750,5 @@ function handleAdminUpgrade(req, socket, head) {
 
 module.exports = {
   handleAdminRoute, handleAdminUpgrade, adminPageHtml, runnerPageHtml, issueSession, verifySession,
-  checkMessageContent, statusPayload,
+  checkMessageContent, statusPayload, guildSettingsPayload, parseGuildSettingsPatch, GUILD_SETTING_FIELDS,
 };
