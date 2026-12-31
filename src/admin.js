@@ -167,18 +167,32 @@ function currentSession(req) {
 function sendAdminJson(res, status, obj, extraHeaders = {}) {
   const body = JSON.stringify(obj);
   const accept = String((res.req && res.req.headers['accept-encoding']) || '');
-  // ログ付き一覧など大きな応答はgzipで転送量を減らす
+  // ログ付き一覧など大きな応答はgzipで転送量を減らす。
+  // 同期圧縮でイベントループ（Bot本体・プロキシ）を止めないよう非同期で行い、
+  // 圧縮レベルも速度寄りにする（一覧の自動更新で頻繁に呼ばれるため）
   if (body.length > 4096 && /\bgzip\b/.test(accept)) {
-    const gz = zlib.gzipSync(body, { level: 6 });
-    res.writeHead(status, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'Content-Encoding': 'gzip',
-      'Content-Length': gz.length,
-      Vary: 'Accept-Encoding',
-      ...extraHeaders,
+    zlib.gzip(body, { level: 3 }, (err, gz) => {
+      if (res.writableEnded || res.destroyed) return;
+      if (err) {
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Length': Buffer.byteLength(body),
+          ...extraHeaders,
+        });
+        res.end(body);
+        return;
+      }
+      res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Encoding': 'gzip',
+        'Content-Length': gz.length,
+        Vary: 'Accept-Encoding',
+        ...extraHeaders,
+      });
+      res.end(gz);
     });
-    res.end(gz);
     return;
   }
   res.writeHead(status, {

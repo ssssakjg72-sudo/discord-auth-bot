@@ -127,6 +127,9 @@ const MAX_RUNNING_WEB = envInt(
 );
 const MAX_RUNNING_BOT = envInt('SCRIPT_MAX_RUNNING_BOT', 5, 1, 50);
 const MAX_RUNNING = MAX_RUNNING_WEB + MAX_RUNNING_BOT;
+// 静的サイトは子プロセスを起動しない（配信だけ）ため、プロセス枠とは別枠で
+// 多めに同時表示できる（Render無料枠でもメモリをほとんど使わない）
+const MAX_RUNNING_STATIC = envInt('SCRIPT_MAX_RUNNING_STATIC', 20, 1, 100);
 // Webサイト用は短め、Bot用（常駐）は長めに稼働できる
 const MAX_RUNTIME_MS = Math.max(1, Number(process.env.SCRIPT_MAX_RUNTIME_MINUTES) || 60) * 60 * 1000;
 const BOT_MAX_RUNTIME_MS = envInt('SCRIPT_BOT_MAX_RUNTIME_MINUTES', 24 * 60, 1, 7 * 24 * 60) * 60 * 1000;
@@ -134,13 +137,53 @@ const BOT_MAX_RUNTIME_MS = envInt('SCRIPT_BOT_MAX_RUNTIME_MINUTES', 24 * 60, 1, 
 const BOT_MAX_RESTARTS = envInt('SCRIPT_BOT_MAX_RESTARTS', 10, 0, 100);
 const MEMORY_MB = envInt('SCRIPT_MEMORY_MB', 128, 32, 2048);
 const PYTHON_MEMORY_MB = 512; // Pythonは仮想メモリを多く使うため緩め
-// 同時実行全体のメモリ予算（Render無料枠512MBでもBot本体を圧迫しないよう、
-// 起動数が増えるほど1件あたりの上限を自動で絞る）
-const TOTAL_MEMORY_MB = envInt('SCRIPT_TOTAL_MEMORY_MB', 384, 64, 8192);
 
+/**
+ * コンテナのメモリ上限（MB）を読む。cgroup v2/v1 の順に確認し、
+ * 読めなければ物理メモリ（上限1024MBで頭打ち）を使う。
+ * Render無料枠（512MB）でも、大きいホストでも実態に合わせて配分できる。
+ */
+function containerMemoryMb() {
+  for (const file of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try {
+      const raw = fs.readFileSync(file, 'utf8').trim();
+      if (raw && raw !== 'max') {
+        const bytes = Number(raw);
+        // cgroup v1 の「上限なし」は巨大な値になるので無視する
+        if (Number.isFinite(bytes) && bytes > 0 && bytes < 64 * 1024 * 1024 * 1024) {
+          return Math.floor(bytes / 1024 / 1024);
+        }
+      }
+    } catch { /* 次の候補へ */ }
+  }
+  return Math.min(1024, Math.floor(os.totalmem() / 1024 / 1024));
+}
+
+const CONTAINER_MEMORY_MB = containerMemoryMb();
+// 同時実行全体のメモリ予算。環境変数で明示されればそれを優先し、
+// 未指定ならコンテナ上限からBot本体用（約160MB）を差し引いて自動決定する
+// （Render無料枠512MBなら約352MB、大きいホストならその分広がる）。
+const TOTAL_MEMORY_MB = process.env.SCRIPT_TOTAL_MEMORY_MB
+  ? envInt('SCRIPT_TOTAL_MEMORY_MB', 384, 64, 8192)
+  : Math.max(192, Math.min(1536, CONTAINER_MEMORY_MB - 160));
+
+/** 実行中プロセスへ配分済みのメモリ合計（MB） */
+function allocatedMemoryMb() {
+  let total = 0;
+  for (const entry of running.values()) {
+    if (entry.child && entry.memoryMb) total += entry.memoryMb;
+  }
+  return total;
+}
+
+/**
+ * 次に起動するプロセスへのメモリ配分（MB）。
+ * 残り予算の範囲で配り、予算を超えて配らない（最低32MBは保証するので、
+ * 枠いっぱいまで起動してもBot本体を圧迫しにくい）。
+ */
 function memoryMbForNext() {
-  const active = [...running.values()].filter((e) => e.child).length;
-  return Math.max(48, Math.min(MEMORY_MB, Math.floor(TOTAL_MEMORY_MB / (active + 1))));
+  const remaining = TOTAL_MEMORY_MB - allocatedMemoryMb();
+  return Math.max(32, Math.min(MEMORY_MB, remaining));
 }
 const MAX_LOG_LINES = 300;
 const MAX_LOG_CHARS = 64 * 1024;
@@ -448,6 +491,20 @@ function candidateBins(kind) {
 }
 
 function probeRuntime(kind, bin) {
+  // 現在動いているNodeはバージョンが分かっているのでspawnしない
+  if (kind === 'node' && bin === process.execPath) {
+    const version = parseVersion(process.versions.node);
+    return {
+      id: `node-${process.versions.node}`,
+      kind,
+      bin,
+      version: process.versions.node,
+      major: version.major,
+      minor: version.minor,
+      patch: version.patch,
+      label: `Node.js ${process.versions.node}`,
+    };
+  }
   try {
     const result = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
     const text = `${result.stdout || ''}${result.stderr || ''}`.trim();
@@ -1129,8 +1186,33 @@ let scripts = loadMeta(); // [{id, name, type, ext, size, uploadedAt, public, la
 const running = new Map(); // id -> {child|null, port, static, startedAt, logs, ...}
 const installs = new Map(); // id -> 依存インストール実行中 {child, logs, autoStart, ...}
 const publicHits = new Map(); // `${ip}:${id}` -> [timestamps]
-// プロキシ先（127.0.0.1の子アプリ）への接続を使い回して高速化する
-const proxyAgent = new http.Agent({ keepAlive: true, maxSockets: 32, timeout: 60000 });
+// プロキシ先（127.0.0.1の子アプリ）への接続を使い回して高速化する。
+// keepAliveMsecsを長めにしてアイドル接続を保持し、scheduling:'lifo'で
+// 直近使った（温かい）接続から再利用する。Nagle遅延も切って小さい
+// レスポンス（API等）の待ち時間を減らす。
+const proxyAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30000,
+  maxSockets: 64,
+  maxFreeSockets: 32,
+  scheduling: 'lifo',
+  timeout: 60000,
+});
+const proxyAgentCreateConnection = proxyAgent.createConnection.bind(proxyAgent);
+proxyAgent.createConnection = (...args) => {
+  const socket = proxyAgentCreateConnection(...args);
+  if (socket && typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
+  return socket;
+};
+
+// 静的配信キャッシュ: _redirectsの読み直しと、テキスト系ファイルのgzip結果を
+// 使い回す（毎リクエストの同期ファイル読み＋圧縮を避ける）
+const redirectsCache = new Map(); // serveRoot -> {rules, expiresAt}
+const staticGzipCache = new Map(); // filePath -> {etag, gz, bytes}
+let staticGzipCacheBytes = 0;
+const STATIC_GZIP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const STATIC_GZIP_TYPES = new Set(['.html', '.htm', '.css', '.js', '.mjs', '.json',
+  '.map', '.txt', '.md', '.xml', '.svg', '.csv', '.webmanifest']);
 
 function scriptPath(script) {
   return path.join(FILES_DIR, `${script.id}${script.ext || '.js'}`);
@@ -1177,6 +1259,23 @@ function runningCountOfKind(kind) {
   let count = 0;
   for (const entry of running.values()) {
     if (entry.kind === kind) count += 1;
+  }
+  return count;
+}
+
+/** 子プロセスを実際に起動している件数（静的配信は含めない） */
+function runningProcessCountOfKind(kind) {
+  let count = 0;
+  for (const entry of running.values()) {
+    if (entry.kind === kind && !entry.static) count += 1;
+  }
+  return count;
+}
+
+function runningStaticCount() {
+  let count = 0;
+  for (const entry of running.values()) {
+    if (entry.static) count += 1;
   }
   return count;
 }
@@ -1290,17 +1389,18 @@ function pushLog(entry, text) {
     entry.logs.push(line.slice(0, 1000));
     entry.logChars += Math.min(line.length, 1000) + 1;
   }
-  // shift()を繰り返さず、超過分をまとめて落とす
+  // shift()を繰り返さず、超過分をまとめて落とす（落とす件数は1回の走査で決める）
   if (entry.logs.length > MAX_LOG_LINES || entry.logChars > MAX_LOG_CHARS) {
     let drop = Math.max(0, entry.logs.length - MAX_LOG_LINES);
-    while (drop < entry.logs.length
-      && entry.logChars - entry.logs.slice(0, drop).reduce((n, l) => n + l.length + 1, 0) > MAX_LOG_CHARS) {
+    let chars = entry.logChars;
+    for (let i = 0; i < drop; i += 1) chars -= entry.logs[i].length + 1;
+    while (drop < entry.logs.length && chars > MAX_LOG_CHARS) {
+      chars -= entry.logs[drop].length + 1;
       drop += 1;
     }
     if (drop > 0) {
-      const removed = entry.logs.splice(0, drop);
-      entry.logChars -= removed.reduce((n, l) => n + l.length + 1, 0);
-      if (entry.logChars < 0) entry.logChars = 0;
+      entry.logs.splice(0, drop);
+      entry.logChars = Math.max(0, chars);
     }
   }
 }
@@ -1906,11 +2006,12 @@ async function performInstall(script, entry, snapshot) {
         [...tool.prefixArgs, 'install', '--ignore-scripts', '--no-audit',
           '--no-fund',
           ...(snapshot.npm.includeDev ? [] : ['--omit=dev']),
-          '--loglevel=warn', '--no-progress'],
+          '--loglevel=warn', '--no-progress', '--prefer-offline'],
         rootDir,
         {
           ...installEnv(script, path.dirname(resolved.runtime.bin)),
-          npm_config_cache: path.join(work, '.npm-cache'),
+          // キャッシュはスクリプト間で共有し、2回目以降のインストールを速くする
+          npm_config_cache: path.join(BASE_DIR, '.npm-cache'),
           npm_config_ignore_scripts: 'true',
           npm_config_audit: 'false',
           npm_config_fund: 'false',
@@ -1951,7 +2052,8 @@ async function performInstall(script, entry, snapshot) {
         result = await runInstallStep(
           script, entry, 'pip install を実行中…',
           venvPython,
-          ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-cache-dir',
+          ['-m', 'pip', 'install', '--disable-pip-version-check',
+            '--cache-dir', path.join(BASE_DIR, '.pip-cache'),
             '--no-input', '--only-binary=:all:', '-r', path.join(rootDir, 'requirements.txt')],
           rootDir,
           {
@@ -2009,7 +2111,8 @@ async function performInstall(script, entry, snapshot) {
                 ...installEnv(script, path.dirname(resolved.runtime.bin)),
                 NODE_ENV: 'production',
                 CI: 'true',
-                npm_config_cache: path.join(work, '.npm-cache'),
+                // キャッシュはスクリプト間で共有し、2回目以降のインストールを速くする
+          npm_config_cache: path.join(BASE_DIR, '.npm-cache'),
                 // 相対パス配信でも壊れないよう、対応フレームワーク向けに案内
                 BASE_URL: './',
               },
@@ -2282,6 +2385,12 @@ function listScripts() {
       maxRunning: MAX_RUNNING,
       maxRunningWeb: MAX_RUNNING_WEB,
       maxRunningBot: MAX_RUNNING_BOT,
+      maxRunningStatic: MAX_RUNNING_STATIC,
+      runningStatic: runningStaticCount(),
+      // メモリ予算の配分状況（コンテナ上限から自動決定・配分済み合計）
+      containerMemoryMb: CONTAINER_MEMORY_MB,
+      totalMemoryMb: TOTAL_MEMORY_MB,
+      allocatedMemoryMb: allocatedMemoryMb(),
       maxRuntimeMinutes: Math.round(MAX_RUNTIME_MS / 60000),
       botMaxRuntimeMinutes: Math.round(BOT_MAX_RUNTIME_MS / 60000),
       botMaxRestarts: BOT_MAX_RESTARTS,
@@ -3199,6 +3308,7 @@ async function pingScript(id) {
         const started = Date.now();
         const req = http.get({
           host: '127.0.0.1', port: entry.port, path: '/', timeout: 3000,
+          agent: proxyAgent, // プロキシと同じ接続プールを使い回す
         }, (res) => {
           res.resume();
           res.on('end', () => resolve({
@@ -3246,10 +3356,13 @@ async function restartScript(id) {
   const stopped = stopScript(script.id);
   if (!stopped.ok) return stopped;
   const entry = running.get(script.id);
-  if (entry) entry.stopReason = '再起動のため停止しました';
-  const deadline = Date.now() + 8000;
-  while (running.has(script.id) && Date.now() < deadline) {
-    await new Promise((resolve) => { setTimeout(resolve, 100); });
+  if (entry) {
+    entry.stopReason = '再起動のため停止しました';
+    // 終了通知を待つ（ポーリングしないので、止まった瞬間に次へ進める）
+    await Promise.race([
+      new Promise((resolve) => { (entry.exitWaiters ||= []).push(resolve); }),
+      new Promise((resolve) => { setTimeout(resolve, 8000).unref(); }),
+    ]);
   }
   if (running.has(script.id)) {
     return { ok: false, error: '停止に時間がかかっています。少し待ってから「起動」を押してください' };
@@ -3277,7 +3390,11 @@ function finishEntry(script, entry, code, signal) {
   clearTimeout(entry.timer);
   clearTimeout(entry.restartTimer);
   entry.restartTimer = null;
+  entry.memoryMb = 0; // メモリ予算の配分を返す
   running.delete(script.id);
+  if (entry.exitWaiters) {
+    for (const resolve of entry.exitWaiters.splice(0)) resolve();
+  }
   const reason = entry.stopReason
     || (signal ? `停止しました（${signal}）` : `終了しました（終了コード ${code}）`);
   pushLog(entry, `[runner] ${reason}`);
@@ -3342,6 +3459,8 @@ async function spawnInto(script, entry) {
     PATH: '/usr/local/bin:/usr/bin:/bin',
     PORT: String(port),
     HOST: '127.0.0.1',
+    // 子プロセスのスレッドプールを絞り、同時実行時のメモリ・CPU競合を減らす
+    UV_THREADPOOL_SIZE: '2',
   };
   const limitMs = kindRuntimeMs(kind);
 
@@ -3349,6 +3468,7 @@ async function spawnInto(script, entry) {
   let args;
   let env;
   let note;
+  let allocatedMb = 0; // メモリ予算からこのプロセスへ配分する分
   if (effectiveType === 'python') {
     const resolved = resolveRuntime('python', script.pythonVersion || 'auto');
     if (!resolved.runtime) return { error: resolved.error };
@@ -3368,14 +3488,17 @@ async function spawnInto(script, entry) {
       'resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))',
       'target = sys.argv[1]',
       'sys.path.insert(0, sys.argv[3])',
+      // bytecodeキャッシュを作業フォルダに置き、2回目以降のimportを速くする
+      // （-Iでは環境変数が無視されるため、ここで直接指定する）
+      'sys.pycache_prefix = sys.argv[4]',
       'sys.argv = [target, sys.argv[2]]',
       "runpy.run_path(target, run_name='__main__')",
     ].join('\n');
-    args = ['-I', '-u', '-c', wrapper, entryPath, String(port), rootDir];
+    args = ['-I', '-u', '-c', wrapper, entryPath, String(port), rootDir,
+      path.join(work, '.pycache')];
     env = {
       ...baseEnv,
       PYTHONUNBUFFERED: '1',
-      PYTHONDONTWRITEBYTECODE: '1',
       PYTHONNOUSERSITE: '1',
     };
     note = `${py.label}${useVenv ? '・.venv（pipインストール済み）' : ''}・メモリ上限${PYTHON_MEMORY_MB}MB`;
@@ -3387,7 +3510,8 @@ async function spawnInto(script, entry) {
     if (effectiveType === 'php') {
       // PHP内蔵サーバーで配信（Zipはプロジェクトルート、単体はそのファイルをルーターに）
       const docRoot = isZip ? rootDir : work;
-      args = ['-d', `memory_limit=${memoryMbForNext()}M`,
+      allocatedMb = memoryMbForNext();
+      args = ['-d', `memory_limit=${allocatedMb}M`,
         '-S', `127.0.0.1:${port}`, '-t', docRoot];
       if (!isZip) args.push(entryPath);
       else if (script.entry && script.entry !== 'index.php') args.push(entryPath);
@@ -3410,7 +3534,10 @@ async function spawnInto(script, entry) {
     const node = resolved.runtime;
     command = node.bin;
     const memoryMb = memoryMbForNext();
-    args = [`--max-old-space-size=${memoryMb}`, '--max-semi-space-size=4'];
+    allocatedMb = memoryMb;
+    // semi-spaceは配分に合わせて絞る（小さい配分でもGCが回りやすくする）
+    const semiSpaceMb = memoryMb >= 96 ? 4 : memoryMb >= 64 ? 2 : 1;
+    args = [`--max-old-space-size=${memoryMb}`, `--max-semi-space-size=${semiSpaceMb}`];
     if (effectiveType === 'typescript') {
       const entryExt = path.extname(entryPath).toLowerCase();
       const stripFlag = tsFlag(entryExt, node.version);
@@ -3443,6 +3570,9 @@ async function spawnInto(script, entry) {
       ...baseEnv,
       // discord.js等を解決できるよう、アプリのnode_modulesを参照先に入れる
       NODE_PATH: APP_NODE_MODULES,
+      // モジュールのコンパイルキャッシュで2回目以降の起動を速くする
+      // （Node 22.1+。古いNodeでは無視される。書き込み先は作業フォルダ内）
+      NODE_COMPILE_CACHE: path.join(work, '.node-compile-cache'),
     };
     note = `${node.label}${effectiveType === 'typescript' ? '・TypeScript' : ''}・メモリ上限${memoryMb}MB${flag ? '・権限モデル有効' : '・⚠️このNodeでは権限モデルが使えません'}`;
   }
@@ -3460,6 +3590,7 @@ async function spawnInto(script, entry) {
   }
 
   entry.child = child;
+  entry.memoryMb = allocatedMb;
   entry.port = port;
   entry.spawnedAt = Date.now();
   entry.needsRestart = false; // 起動時点で最新のファイルが反映される
@@ -3496,6 +3627,7 @@ async function spawnInto(script, entry) {
       entry.logBuffer = '';
     }
     entry.child = null;
+    entry.memoryMb = 0; // メモリ予算の配分を返す（再起動時に再配分する）
     // Bot用・自動再起動ONで、予期しない終了（手動停止・上限停止以外）なら再起動する
     const ranMs = Date.now() - (entry.spawnedAt || entry.startedAt);
     if (ranMs > 5 * 60 * 1000) entry.restartCount = 0; // 長く動いたら回数をリセット
@@ -3507,7 +3639,7 @@ async function spawnInto(script, entry) {
       return;
     }
     entry.restartCount += 1;
-    const delaySec = Math.min(60, 5 * (2 ** (entry.restartCount - 1)));
+    const delaySec = Math.min(60, 2 * (2 ** (entry.restartCount - 1)));
     pushLog(entry, `[runner] 終了しました（終了コード ${code}${signal ? ` / ${signal}` : ''}）。`
       + `${delaySec}秒後に自動再起動します（${entry.restartCount}/${BOT_MAX_RESTARTS}回目）`);
     script.lastLogs = entry.logs.slice(-MAX_LOG_LINES);
@@ -3533,18 +3665,29 @@ async function runScript(id) {
   if (!script) return { ok: false, error: 'そのファイルは見つかりませんでした' };
   if (running.has(script.id)) return { ok: false, error: 'すでに起動中です' };
   const kind = scriptKind(script);
-  if (runningCountOfKind(kind) >= kindLimit(kind)) {
+  ensureDirs();
+  const work = workPath(script.id);
+  fs.mkdirSync(work, { recursive: true });
+  const isZip = script.type === 'zip';
+  const effectiveType = isZip ? script.entryType : script.type;
+  const isStatic = effectiveType === 'html' || effectiveType === 'static';
+  // 静的サイトはプロセスを起動しないので別枠（多めに同時表示可）。
+  // プロセス枠は静的を除いて数える（静的が枠を食わない）
+  if (isStatic) {
+    if (runningStaticCount() >= MAX_RUNNING_STATIC) {
+      return {
+        ok: false,
+        error: `静的サイトで同時に表示できるのは${MAX_RUNNING_STATIC}件までです`
+          + '（環境変数 SCRIPT_MAX_RUNNING_STATIC で変更できます）',
+      };
+    }
+  } else if (runningProcessCountOfKind(kind) >= kindLimit(kind)) {
     return {
       ok: false,
       error: `${kind === 'bot' ? '🤖 Bot用' : '🌐 Webサイト用'}で同時に起動できるのは${kindLimit(kind)}件までです`
         + '（もう一方の枠は別に使えます。環境変数 SCRIPT_MAX_RUNNING_WEB / SCRIPT_MAX_RUNNING_BOT で変更できます）',
     };
   }
-  ensureDirs();
-  const work = workPath(script.id);
-  fs.mkdirSync(work, { recursive: true });
-  const isZip = script.type === 'zip';
-  const effectiveType = isZip ? script.entryType : script.type;
   // ビルド対象サイトは成果物がまだ無くてもよい（下のインストール/ビルドで作る）
   if (isZip && !script.buildCommand
     && !fs.existsSync(path.join(projectRootPath(script), script.entry))) {
@@ -3590,7 +3733,7 @@ async function runScript(id) {
   running.set(script.id, entry);
 
   // 静的HTML/ファイル/静的サイト(Zip): プロセスは起動せず表示するだけ
-  if (effectiveType === 'html' || effectiveType === 'static') {
+  if (isStatic) {
     entry.static = true;
     pushLog(entry, `[runner] ${isZip ? `静的サイトを表示中です: ${script.name}（入口: ${script.entry}・${script.fileCount}ファイル）` : `静的ファイルを表示中です: ${script.name}`}（自動停止まで最大${Math.round(MAX_RUNTIME_MS / 60000)}分）`);
     pushLog(entry, `[runner] オーナー用URL: /runner/app/${script.id}/`
@@ -3792,6 +3935,10 @@ function publicRateLimited(req, id) {
  * 例: /old /new 301 ／ /api/* /api/:splat 200 ／ /* /index.html 200
  */
 function parseRedirects(serveRoot) {
+  // 毎リクエストでファイルを読まないよう短時間キャッシュする
+  // （_redirects を編集した場合は最大2秒で反映される）
+  const cached = redirectsCache.get(serveRoot);
+  if (cached && cached.expiresAt > Date.now()) return cached.rules;
   const rules = [];
   for (const name of ['_redirects', 'public/_redirects']) {
     let raw = null;
@@ -3810,6 +3957,8 @@ function parseRedirects(serveRoot) {
     }
     if (rules.length) break;
   }
+  if (redirectsCache.size > 100) redirectsCache.clear();
+  redirectsCache.set(serveRoot, { rules, expiresAt: Date.now() + 2000 });
   return rules;
 }
 
@@ -3870,6 +4019,7 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
   // 静的ファイル / 静的サイト（Zip）
   if (entry.static) {
     let filePath = null;
+    let fileStat = null; // 候補探索で取得したstatを配信側でも使い回す
     let statusOverride = 200;
     if (script.type === 'zip') {
       // 入口が dist/index.html 等の場合はそのフォルダを配信ルートにする
@@ -3890,8 +4040,12 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
         const candidate = path.resolve(path.join(serveRoot, rel));
         return inside(candidate) ? candidate : null;
       };
-      const isFile = (candidate) => {
-        try { return Boolean(candidate) && fs.statSync(candidate).isFile(); } catch { return false; }
+      const statOf = (candidate) => {
+        try {
+          if (!candidate) return null;
+          const st = fs.statSync(candidate);
+          return st.isFile() ? st : null;
+        } catch { return null; }
       };
       if (!relPath) relPath = path.posix.basename(script.entry || 'index.html');
 
@@ -3922,7 +4076,8 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
       }
       for (const cand of candidates) {
         const resolved = resolveRel(cand);
-        if (isFile(resolved)) { filePath = resolved; break; }
+        const st = statOf(resolved);
+        if (st) { filePath = resolved; fileStat = st; break; }
       }
       if (!filePath) {
         if (relPath.startsWith('api/')) {
@@ -3943,9 +4098,11 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
         } else {
           // カスタム404ページがあれば使う
           const custom404 = ['404.html', '404.htm']
-            .map((name) => resolveRel(name)).find(isFile);
+            .map((name) => resolveRel(name))
+            .find((candidate) => statOf(candidate));
           if (custom404) {
             filePath = custom404;
+            fileStat = statOf(custom404);
             statusOverride = 404;
           } else {
             sendAppHtml(res, 404, '見つかりません', 'そのファイルはありません。');
@@ -3962,7 +4119,7 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
     }
     let stat;
     try {
-      stat = fs.statSync(filePath);
+      stat = fileStat || fs.statSync(filePath);
       if (!stat.isFile()) throw new Error('not a file');
     } catch {
       sendAppHtml(res, 500, '読み込めませんでした', 'ファイルが見つかりません。');
@@ -3995,6 +4152,43 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
       res.end();
       return true;
     }
+    // テキスト系はgzip結果をキャッシュして配信する（転送量を減らして速くする）。
+    // Range指定時は素のバイト列が必要なので圧縮しない。
+    if (statusOverride === 200 && !req.headers.range
+      && (req.method === 'GET' || req.method === 'HEAD')
+      && STATIC_GZIP_TYPES.has(ext)
+      && stat.size >= 1024 && stat.size <= 512 * 1024
+      && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+      let cachedGz = staticGzipCache.get(filePath);
+      if (!cachedGz || cachedGz.etag !== etag) {
+        try {
+          const gz = zlib.gzipSync(fs.readFileSync(filePath), { level: 6 });
+          if (cachedGz) staticGzipCacheBytes -= cachedGz.bytes;
+          cachedGz = { etag, gz, bytes: gz.length };
+          // キャッシュ上限を超えたら古いものから捨てる（Mapの挿入順）
+          while (staticGzipCacheBytes + gz.length > STATIC_GZIP_CACHE_MAX_BYTES
+            && staticGzipCache.size) {
+            const oldestKey = staticGzipCache.keys().next().value;
+            staticGzipCacheBytes -= staticGzipCache.get(oldestKey).bytes;
+            staticGzipCache.delete(oldestKey);
+          }
+          staticGzipCache.set(filePath, cachedGz);
+          staticGzipCacheBytes += gz.length;
+        } catch { cachedGz = null; }
+      }
+      if (cachedGz && cachedGz.gz.length < stat.size) {
+        const gzHeaders = {
+          ...headers,
+          'Content-Encoding': 'gzip',
+          'Content-Length': cachedGz.gz.length,
+          Vary: 'Accept-Encoding',
+        };
+        delete gzHeaders['Accept-Ranges'];
+        res.writeHead(200, gzHeaders);
+        res.end(req.method === 'HEAD' ? undefined : cachedGz.gz);
+        return true;
+      }
+    }
     // Rangeリクエスト（動画・音声のシーク等）
     let startByte = 0;
     let endByte = stat.size - 1;
@@ -4021,7 +4215,9 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
       res.end();
       return true;
     }
-    const stream = fs.createReadStream(filePath, { start: startByte, end: endByte });
+    const stream = fs.createReadStream(filePath, {
+      start: startByte, end: endByte, highWaterMark: 256 * 1024,
+    });
     stream.on('error', () => res.destroy());
     stream.pipe(res);
     return true;
@@ -4040,12 +4236,25 @@ function handleAppRequest(req, res, id, subPath, search, mode) {
     return true;
   }
 
+  // リクエストサイズ上限は、Content-Lengthが分かる場合は転送前に弾く
+  const declaredLength = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_PROXY_BODY_BYTES) {
+    sendAppHtml(res, 413, 'リクエストが大きすぎます', '送信できるサイズの上限を超えています。');
+    req.destroy();
+    return true;
+  }
+  if (req.socket && typeof req.socket.setNoDelay === 'function') {
+    req.socket.setNoDelay(true);
+  }
+
   // リバースプロキシ（管理セッションCookie等はアプリへ渡さない）
   const headers = { ...req.headers };
   delete headers.cookie;
   delete headers.authorization;
   delete headers.connection;
-  delete headers['content-length'];
+  // Content-Lengthはそのまま渡す（上流がchunkedで待たずに処理できる）。
+  // 転送中の実サイズも下で数えて上限を守る
+  if (!Number.isFinite(declaredLength)) delete headers['content-length'];
   headers.host = `127.0.0.1:${entry.port}`;
   headers['x-forwarded-for'] = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '');
   headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || 'http';
@@ -4140,7 +4349,9 @@ function handleAppUpgrade(req, socket, head, id, subPath, search, mode) {
     socket.destroy();
     return true;
   }
+  if (typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
   const upstream = net.connect(entry.port, '127.0.0.1', () => {
+    upstream.setNoDelay(true);
     const headers = { ...req.headers };
     delete headers.cookie;
     delete headers.authorization;
