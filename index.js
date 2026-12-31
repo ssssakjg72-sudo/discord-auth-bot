@@ -421,7 +421,7 @@ const client = new Client({
 
 const FEATURE_COMMAND_NAMES = new Set([
   'ヘルプ', 'サーバー情報', 'ユーザー情報', 'お知らせ', '投票',
-  '抽選', 'リマインダー', 'レベル', 'ランク', 'ウェルカム設定',
+  '抽選', 'リアクション抽選', 'リマインダー', 'レベル', 'ランク', 'ウェルカム設定',
 ]);
 const LEVEL_COMMAND_NAMES = new Set(['レベル', 'ランク']);
 
@@ -534,7 +534,7 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     // ---- 便利機能コマンド（/ヘルプ /投票 /レベル など） ----
-    if (await handleFeatureCommand(interaction, { canManage, denyIfCannotManage })) return;
+    if (await handleFeatureCommand(interaction, { canManage, denyIfCannotManage, isOwnerId })) return;
 
     // ---- 削除・編集ログ（/削除ログ設定 /削除履歴、管理者のみ） ----
     if (await handleMessageLogCommand(interaction, { canManage, denyIfCannotManage })) return;

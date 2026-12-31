@@ -13,5 +13,5 @@
     "start": "node --max-old-space-size=256 index.js"
   },
   "type": "commonjs",
-  "version": "1.25.0"
+  "version": "1.26.0"
 }
